@@ -565,30 +565,47 @@ def _render_lufs_meter(lufs: Optional[float], role_cls: str) -> str:
 
 
 def _render_mini_spectral_strip(t: TrackAnalysis) -> str:
-    """Renders a 4-band spectral power pill strip inside a track card."""
+    """Renders a 4-band proportional stacked energy bar and horizontal breakdown inside a track card."""
     if not t.spectral_balance_db:
         return ""
-    short_names = {
-        "Sub/Bass (20-250 Hz)": "Bass",
-        "Low-Mid (250-1000 Hz)": "Low-Mid",
-        "High-Mid (1-5 kHz)": "High-Mid",
-        "Air (5-20 kHz)": "Air",
+    band_meta = {
+        "Sub/Bass (20-250 Hz)": ("Bass", "20-250 Hz", "var(--md-primary)"),
+        "Low-Mid (250-1000 Hz)": ("Low-Mid", "250-1k Hz", "var(--md-tertiary)"),
+        "High-Mid (1-5 kHz)": ("High-Mid", "1-5 kHz", "var(--md-ok)"),
+        "Air (5-20 kHz)": ("Air", "5-20 kHz", "var(--md-warn)"),
     }
-    bars: List[str] = []
-    for k, v in t.spectral_balance_db.items():
-        lbl = html.escape(short_names.get(k, k))
-        pct = max(14.0, min(100.0, ((v + 24.0) / 24.0) * 100.0))
-        bars.append(
-            "<div class='mini-spec-col'>"
-            f"<div class='mini-spec-bar-wrap'><div class='mini-spec-bar' style='height:{pct:.1f}%'></div></div>"
-            f"<span class='mini-spec-val mono'>{v:.1f}</span>"
-            f"<span class='mini-spec-lbl'>{lbl}</span>"
+    items = list(t.spectral_balance_db.items())
+    raw_shares = [10.0 ** (v / 10.0) for _, v in items]
+    total_share = sum(raw_shares) or EPS
+
+    stacked_segs: List[str] = []
+    rows: List[str] = []
+    for idx, (k, v) in enumerate(items):
+        pct = max(0.0, min(100.0, (raw_shares[idx] / total_share) * 100.0))
+        short_lbl, freq_lbl, color_var = band_meta.get(k, (k, "", "var(--md-primary)"))
+        safe_lbl = html.escape(short_lbl)
+        safe_freq = html.escape(freq_lbl)
+        tip = f"{short_lbl} ({freq_lbl}): {pct:.1f}% ({v:.1f} dB)" if freq_lbl else f"{short_lbl}: {pct:.1f}% ({v:.1f} dB)"
+        stacked_segs.append(
+            f"<div class='spec-stack-seg' style='flex:{max(pct, 1.5):.2f} 1 0;background:{color_var}' "
+            f"title='{html.escape(tip)}'></div>"
+        )
+        pct_txt = f"{pct:.1f}%" if pct < 10.0 else f"{pct:.0f}%"
+        freq_span = f" <span class='spec-band-freq'>{safe_freq}</span>" if safe_freq else ""
+        rows.append(
+            "<div class='spec-band-item'>"
+            "<div class='spec-band-top'>"
+            f"<span class='spec-band-name'><span class='spec-band-dot' style='background:{color_var}'></span>{safe_lbl}{freq_span}</span>"
+            f"<span class='spec-band-val mono'>{pct_txt} <span class='seg-muted'>({v:.1f} dB)</span></span>"
+            "</div>"
+            f"<div class='spec-band-track'><div class='spec-band-fill' style='width:{min(100.0, max(2.0, pct)):.1f}%;background:{color_var}'></div></div>"
             "</div>"
         )
     return (
         "<div class='mini-spec-card'>"
-        "<div class='mini-spec-head'>4-Band Spectral Power (dB rel.)</div>"
-        f"<div class='mini-spec-grid'>{''.join(bars)}</div>"
+        "<div class='mini-spec-head'><span>Frequency Energy Share</span><span class='seg-muted'>% of total power (dB rel.)</span></div>"
+        f"<div class='spec-stack-bar' role='img' aria-label='4-band frequency energy distribution'>{''.join(stacked_segs)}</div>"
+        f"<div class='spec-band-grid'>{''.join(rows)}</div>"
         "</div>"
     )
 
@@ -1246,16 +1263,23 @@ def generate_html_report(
         "    .lufs-thumb { position: absolute; top: 50%; width: 1rem; height: 1rem; border-radius: 50%; background: var(--md-surf-lowest); border: 3px solid var(--md-primary); transform: translate(-50%, -50%); z-index: 3; }",
         "    .lufs-scale-ticks { position: relative; display: flex; justify-content: space-between; font-size: 0.80rem; color: var(--md-text-muted); margin-top: 0.35rem; }",
         "    .lufs-scale-ticks .tick-mid { position: absolute; transform: translateX(-50%); }",
-        "    /* Mini 4-Band Spectral Card */",
-        "    .mini-spec-card { background: var(--md-surf); border-radius: 1.3rem; padding: 0.9rem 1rem; margin-top: 0.9rem; }",
-        "    .mini-spec-head { font-size: 0.86rem; font-weight: 700; color: var(--md-text-muted); margin-bottom: 0.65rem; }",
-        "    .mini-spec-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.65rem; }",
-        "    .mini-spec-col { display: flex; flex-direction: column; align-items: center; gap: 0.32rem; }",
-        "    .mini-spec-bar-wrap { width: 100%; height: 3.1rem; background: var(--md-surf-highest); border-radius: 0.7rem; display: flex; align-items: flex-end; overflow: hidden; padding: 0.2rem; }",
-        "    .mini-spec-bar { width: 100%; background: var(--md-primary); border-radius: 0.5rem; opacity: 0.88; transition: height 0.45s var(--md-spring-default); }",
-        "    .role-b .mini-spec-bar { background: var(--md-tertiary); }",
-        "    .mini-spec-val { font-size: 0.86rem; font-weight: 700; }",
-        "    .mini-spec-lbl { font-size: 0.80rem; font-weight: 700; color: var(--md-text-muted); }",
+        "    /* Mini 4-Band Spectral Energy Share Card */",
+        "    .mini-spec-card { background: var(--md-surf); border-radius: 1.3rem; padding: 0.95rem 1.05rem; margin-top: 0.9rem; }",
+        "    .mini-spec-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.4rem; font-size: 0.86rem; font-weight: 700; color: var(--md-text-muted); margin-bottom: 0.65rem; }",
+        "    .spec-stack-bar { display: flex; gap: 3px; height: 0.85rem; width: 100%; margin-bottom: 0.85rem; }",
+        "    .spec-stack-seg { height: 100%; border-radius: 4px; transition: flex 0.45s var(--md-spring-default), transform 0.25s var(--md-spring-fast); }",
+        "    .spec-stack-seg:first-child { border-radius: 9999px 4px 4px 9999px; }",
+        "    .spec-stack-seg:last-child { border-radius: 4px 9999px 9999px 4px; }",
+        "    .spec-stack-seg:hover { transform: scaleY(1.22); }",
+        "    .spec-band-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.65rem 1rem; }",
+        "    .spec-band-item { display: flex; flex-direction: column; gap: 0.32rem; }",
+        "    .spec-band-top { display: flex; justify-content: space-between; align-items: baseline; gap: 0.4rem; }",
+        "    .spec-band-name { display: inline-flex; align-items: center; gap: 0.38rem; font-size: 0.84rem; font-weight: 700; color: var(--md-text); }",
+        "    .spec-band-dot { width: 0.55rem; height: 0.55rem; border-radius: 50%; flex-shrink: 0; }",
+        "    .spec-band-freq { font-size: 0.74rem; font-weight: 600; color: var(--md-text-muted); }",
+        "    .spec-band-val { font-size: 0.84rem; font-weight: 700; white-space: nowrap; }",
+        "    .spec-band-track { height: 0.42rem; width: 100%; background: var(--md-surf-highest); border-radius: var(--md-shape-full); overflow: hidden; }",
+        "    .spec-band-fill { height: 100%; border-radius: var(--md-shape-full); transition: width 0.45s var(--md-spring-default); }",
         "    /* Material 3 Expressive Segmented List */",
         "    .m3-seg-list { display: flex; flex-direction: column; gap: 0.24rem; }",
         "    .m3-seg-item {",
@@ -1448,6 +1472,7 @@ def generate_html_report(
         "      .kpi-tile { grid-column: span 1; }",
         "      .kpi-ring-tile { grid-column: span 2; }",
         "      .grid { grid-template-columns: 1fr; }",
+        "      .spec-band-grid { grid-template-columns: 1fr; }",
         "      .spectral-row { grid-template-columns: 1fr; gap: 6px; }",
         "      .hero-stat-container { flex-direction: column; align-items: flex-start; }",
         "      .hero-stat-right { align-items: flex-start; text-align: left; }",
