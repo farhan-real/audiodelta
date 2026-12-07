@@ -537,29 +537,63 @@ def _clover_shape_svg(fill_var: str, cls: str = "m3-clover-bg") -> str:
 def _render_lufs_meter(lufs: Optional[float], role_cls: str) -> str:
     """Renders an interactive visual LUFS loudness scale meter (-30 to 0 LUFS)."""
     target_pct = ((-14.0 + 30.0) / 30.0) * 100.0
+    zone_left = ((-16.0 + 30.0) / 30.0) * 100.0
+    zone_width = ((-13.0 - (-16.0)) / 30.0) * 100.0
     if lufs is None:
         return (
             "<div class='m3-lufs-meter is-empty'>"
-            "<div class='lufs-scale-head'><span>Loudness Scale (-30 to 0 LUFS)</span><span class='mono'>N/A</span></div>"
-            f"<div class='lufs-track'><div class='lufs-target' style='left:{target_pct:.2f}%' title='Streaming target (-14 LUFS)'></div></div>"
-            "<div class='lufs-scale-ticks mono'><span>-30</span><span class='tick-mid' style='left:53.33%'>-14</span><span>0 dB</span></div>"
+            "<div class='lufs-scale-head'>"
+            "<span class='lufs-head-title'>Loudness Scale <span class='lufs-ref-pill'>Streaming ref -14</span></span>"
+            "<span class='m3-status-pill chip-neutral'>N/A</span>"
+            "</div>"
+            "<div class='lufs-track'>"
+            f"<div class='lufs-zone' style='left:{zone_left:.2f}%;width:{zone_width:.2f}%' title='Streaming sweet spot (-16 to -13 LUFS)'></div>"
+            f"<div class='lufs-target' style='left:{target_pct:.2f}%' title='Streaming reference (-14.0 LUFS)'></div>"
+            "</div>"
+            "<div class='lufs-scale-ticks mono'><span>&larr; Quieter (-30)</span><span class='tick-mid' style='left:53.33%'>-14</span><span>(0) Louder &rarr;</span></div>"
             "</div>"
         )
+
+    diff = lufs - (-14.0)
+    if lufs > -10.0:
+        level_lbl = "Very loud"
+        pill_cls = "chip-warn"
+    elif lufs > -13.5:
+        level_lbl = "Loud"
+        pill_cls = "chip-ok"
+    elif lufs >= -15.5:
+        level_lbl = "Streaming ideal"
+        pill_cls = "chip-ok"
+    elif lufs >= -20.0:
+        level_lbl = "Quiet"
+        pill_cls = "chip-neutral"
+    else:
+        level_lbl = "Very quiet"
+        pill_cls = "chip-warn"
+
+    if abs(diff) <= 0.3:
+        rel_txt = "at ref"
+    elif diff > 0.0:
+        rel_txt = f"{diff:.1f} LU louder"
+    else:
+        rel_txt = f"{abs(diff):.1f} LU quieter"
+
     fill_pct = max(2.0, min(98.5, ((lufs + 30.0) / 30.0) * 100.0))
     fill_var = "var(--md-primary)" if role_cls == "role-a" else "var(--md-tertiary)"
     return (
         "<div class='m3-lufs-meter'>"
         "<div class='lufs-scale-head'>"
-        "<span>Loudness Scale</span>"
-        "<span class='mono'>Target -14 LUFS</span>"
+        "<span class='lufs-head-title'>Loudness Scale <span class='lufs-ref-pill' title='Typical streaming playback level (Spotify/YouTube ~ -14 LUFS)'>Streaming ref -14</span></span>"
+        f"<span class='m3-status-pill {pill_cls}'>{level_lbl} &bull; {rel_txt}</span>"
         "</div>"
         "<div class='lufs-track' role='img' "
-        f"aria-label='Loudness {lufs:.1f} LUFS on -30 to 0 scale'>"
+        f"aria-label='Loudness {lufs:.1f} LUFS, {level_lbl}, {rel_txt} than -14 LUFS reference'>"
+        f"<div class='lufs-zone' style='left:{zone_left:.2f}%;width:{zone_width:.2f}%' title='Streaming sweet spot (-16 to -13 LUFS)'></div>"
         f"<div class='lufs-fill' style='width:{fill_pct:.2f}%;background:{fill_var}'></div>"
         f"<div class='lufs-target' style='left:{target_pct:.2f}%' title='Streaming reference (-14.0 LUFS)'></div>"
         f"<div class='lufs-thumb' style='left:{fill_pct:.2f}%;border-color:{fill_var}'></div>"
         "</div>"
-        "<div class='lufs-scale-ticks mono'><span>-30</span><span class='tick-mid' style='left:53.33%'>-14</span><span>0 dB</span></div>"
+        "<div class='lufs-scale-ticks mono'><span>&larr; Quieter (-30)</span><span class='tick-mid' style='left:53.33%'>-14</span><span>(0) Louder &rarr;</span></div>"
         "</div>"
     )
 
@@ -747,10 +781,20 @@ def generate_html_report(
     if a.lufs is not None and b.lufs is not None:
         lufs_diff = b.lufs - a.lufs
         lufs_delta = f"{lufs_diff:+.1f} LU"
-        lufs_hint = "Louder" if lufs_diff > 0.2 else ("Quieter" if lufs_diff < -0.2 else "Matched")
+        if lufs_diff > 0.2:
+            lufs_hint = "Louder"
+            lufs_delta_badge = f"<span class='m3-status-pill chip-ok'>Louder</span>"
+        elif lufs_diff < -0.2:
+            lufs_hint = "Quieter"
+            lufs_delta_badge = f"<span class='m3-status-pill chip-warn'>Quieter</span>"
+        else:
+            lufs_hint = "Matched"
+            lufs_delta_badge = "<span class='m3-status-pill chip-neutral'>Matched</span>"
+        lufs_delta_cell = f"{html.escape(lufs_delta)} {lufs_delta_badge}"
     else:
         lufs_delta = "N/A"
         lufs_hint = "Unavailable"
+        lufs_delta_cell = "N/A"
 
     lra_delta = f"{b.lra - a.lra:+.1f} LU" if (a.lra is not None and b.lra is not None) else "N/A"
     crest_delta = f"{b.crest_factor_db - a.crest_factor_db:+.1f} dB"
@@ -1253,16 +1297,19 @@ def generate_html_report(
         "    .m3-lufs-meter {",
         "      background: var(--md-surf);",
         "      border-radius: 1.2rem;",
-        "      padding: 0.85rem 1rem 0.7rem;",
+        "      padding: 0.9rem 1.05rem 0.75rem;",
         "      margin-bottom: 0.9rem;",
         "    }",
-        "    .lufs-scale-head { display: flex; justify-content: space-between; font-size: 0.86rem; font-weight: 700; color: var(--md-text-muted); margin-bottom: 0.5rem; }",
-        "    .lufs-track { position: relative; height: 0.72rem; background: var(--md-surf-highest); border-radius: var(--md-shape-full); }",
-        "    .lufs-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: var(--md-shape-full); opacity: 0.85; transition: width 0.5s var(--md-spring-default); }",
-        "    .lufs-target { position: absolute; top: -0.2rem; bottom: -0.2rem; width: 2px; background: var(--md-text); opacity: 0.65; border-radius: 2px; z-index: 2; }",
-        "    .lufs-thumb { position: absolute; top: 50%; width: 1rem; height: 1rem; border-radius: 50%; background: var(--md-surf-lowest); border: 3px solid var(--md-primary); transform: translate(-50%, -50%); z-index: 3; }",
-        "    .lufs-scale-ticks { position: relative; display: flex; justify-content: space-between; font-size: 0.80rem; color: var(--md-text-muted); margin-top: 0.35rem; }",
-        "    .lufs-scale-ticks .tick-mid { position: absolute; transform: translateX(-50%); }",
+        "    .lufs-scale-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.45rem; font-size: 0.86rem; font-weight: 700; color: var(--md-text-muted); margin-bottom: 0.6rem; }",
+        "    .lufs-head-title { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; color: var(--md-text); }",
+        "    .lufs-ref-pill { background: var(--md-surf-highest); color: var(--md-text-muted); padding: 0.18rem 0.55rem; border-radius: var(--md-shape-full); font-size: 0.74rem; font-weight: 700; }",
+        "    .lufs-track { position: relative; height: 0.82rem; background: var(--md-surf-highest); border-radius: var(--md-shape-full); }",
+        "    .lufs-zone { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--md-ok) 28%, transparent); border-radius: 4px; z-index: 1; }",
+        "    .lufs-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: var(--md-shape-full); opacity: 0.88; transition: width 0.5s var(--md-spring-default); z-index: 2; }",
+        "    .lufs-target { position: absolute; top: -0.22rem; bottom: -0.22rem; width: 2.5px; background: var(--md-text); opacity: 0.78; border-radius: 2px; z-index: 3; }",
+        "    .lufs-thumb { position: absolute; top: 50%; width: 1.1rem; height: 1.1rem; border-radius: 50%; background: var(--md-surf-lowest); border: 3px solid var(--md-primary); transform: translate(-50%, -50%); z-index: 4; box-shadow: var(--md-elev-1); }",
+        "    .lufs-scale-ticks { position: relative; display: flex; justify-content: space-between; font-size: 0.76rem; font-weight: 700; color: var(--md-text-muted); margin-top: 0.42rem; }",
+        "    .lufs-scale-ticks .tick-mid { position: absolute; transform: translateX(-50%); color: var(--md-text); }",
         "    /* Mini 4-Band Spectral Energy Share Card */",
         "    .mini-spec-card { background: var(--md-surf); border-radius: 1.3rem; padding: 0.95rem 1.05rem; margin-top: 0.9rem; }",
         "    .mini-spec-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.4rem; font-size: 0.86rem; font-weight: 700; color: var(--md-text-muted); margin-bottom: 0.65rem; }",
@@ -1653,7 +1700,7 @@ def generate_html_report(
         "            <table>",
         "              <thead><tr><th>Metric</th><th>Song A</th><th>Song B</th><th>Delta (B vs A)</th></tr></thead>",
         "              <tbody>",
-        f"                <tr><td data-label='Metric'>Loudness</td><td data-label='Song A' class='mono'>{html.escape(_fmt_opt(a.lufs, 'LUFS'))}</td><td data-label='Song B' class='mono'>{html.escape(_fmt_opt(b.lufs, 'LUFS'))}</td><td data-label='Delta' class='mono'>{html.escape(lufs_delta)}</td></tr>",
+        f"                <tr><td data-label='Metric'>Loudness</td><td data-label='Song A' class='mono'>{html.escape(_fmt_opt(a.lufs, 'LUFS'))}</td><td data-label='Song B' class='mono'>{html.escape(_fmt_opt(b.lufs, 'LUFS'))}</td><td data-label='Delta' class='mono'>{lufs_delta_cell}</td></tr>",
         f"                <tr><td data-label='Metric'>{col_range}</td><td data-label='Song A' class='mono'>{html.escape(_fmt_opt(a.lra, 'LU'))}</td><td data-label='Song B' class='mono'>{html.escape(_fmt_opt(b.lra, 'LU'))}</td><td data-label='Delta' class='mono'>{html.escape(lra_delta)}</td></tr>",
         f"                <tr><td data-label='Metric'>{col_punch}</td><td data-label='Song A' class='mono'>{a.crest_factor_db:.2f} dB</td><td data-label='Song B' class='mono'>{b.crest_factor_db:.2f} dB</td><td data-label='Delta' class='mono'>{crest_delta}</td></tr>",
         f"                <tr><td data-label='Metric'>Sample Peak</td><td data-label='Song A' class='mono'>{a.sample_peak_dbfs:.2f} dBFS</td><td data-label='Song B' class='mono'>{b.sample_peak_dbfs:.2f} dBFS</td><td data-label='Delta' class='mono'>{sp_delta}</td></tr>",
