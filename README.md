@@ -13,11 +13,11 @@
 - **4-Band Spectral Balance:** Welch Power Spectral Density (PSD) analysis across Sub/Bass ($20\text{–}250\text{ Hz}$), Low-Mid ($250\text{–}1000\text{ Hz}$), High-Mid ($1\text{–}5\text{ kHz}$), and Air ($5\text{–}20\text{ kHz}$). Calculated across discrete channels to avoid mono sum phase cancellations.
 
 ### 2. Multi-Window Stereo Phase & Mono Compatibility
-- **Global & Sliding Correlation:** Measures full-track Pearson phase correlation alongside a $100\text{ ms}$ sliding window ($50\%$ overlap) to track instantaneous out-of-phase passages.
+- **Global & Sliding Correlation:** Measures full-track Pearson phase correlation alongside a vectorized $100\text{ ms}$ sliding window ($50\%$ overlap) to track instantaneous out-of-phase passages.
 - **Phase Inversion Tracking:** Computes the exact percentage of active playback windows exhibiting negative correlation ($\rho < 0.0$).
 - **Mono Fold-Down Attenuation:** Quantifies power loss (in dB) when collapsing stereo to mono ($M = \frac{L + R}{2}$).
 - **Mid/Side Energy Ratio:** Evaluates stereo image width changes via logarithmic side-to-mid energy quotients.
-- **Phase-Protected Mono Downmix:** Automatically detects destructive mono cancellation ($E_{\text{mid}} < 0.01 \cdot E_{\text{left}}$) and falls back to isolated single-channel routing for feature analysis.
+- **Phase-Protected Mono Downmix:** Automatically detects destructive mono cancellation ($E_{\text{mid}} < 0.01 \cdot \max(E_{\text{left}}, E_{\text{right}})$) and falls back to the higher-energy isolated channel for feature analysis.
 
 ### 3. Dual-Domain Feature Extraction
 - **Harmonic & Timbral Separation:** Extracts harmonic pitch content via 12-bin Constant-Q Chromagrams (`C1` to `B7`) and timbral envelope textures via 13 Mel-Frequency Cepstral Coefficients (MFCCs).
@@ -25,9 +25,9 @@
 - **Independent L2-Normalization & Weighting:** Combines normalized harmonic ($70\%$) and timbral ($30\%$) vectors into a 25-dimensional unit-norm descriptor per analysis frame.
 
 ### 4. Speed-Ratio Aware Snippet Discovery & Consolidation
-- **Tempo-Preserving Cross-Correlation:** Uses estimated BPM ratios to apply temporal feature matrix resampling, matching identical musical phrases across speed variations (such as half-time or double-time edits).
+- **Tempo-Preserving Cross-Correlation:** Evaluates native $1.0\times$ alignment first and applies BPM-ratio temporal feature resampling only when it meaningfully improves match quality—matching genuine speed variations (such as half-time or double-time edits) while remaining immune to beat-tracker jitter and octave errors.
 - **Competitive Non-Maximum Suppression:** Discards secondary chord cross-talk where a brief chord in Song A matches multiple unrelated timestamps across Song B.
-- **Contiguous Arrangement Consolidation:** Automatically merges adjacent snippet fragments into cohesive arrangement blocks, transforming fragmented matches into continuous musical sections.
+- **Contiguous Arrangement Consolidation:** Automatically merges adjacent snippet fragments sharing timing and diagonal offset continuity into cohesive arrangement blocks.
 
 ### 5. Verified Bipartite Interval Coverage Allocation
 - **Zero False Attribution Across Edits:** Analytic 1D interval subtraction isolates verified shared sections without bridging silent gaps or arrangement modifications.
@@ -36,8 +36,8 @@
 ### 6. Dual Output Reporting & Interactive HTML Export
 - **`simple` Mode:** Natural, intuitive producer/musician terminology (`Song A in Song B`, `Cut from Song A`, `New in Song B`, `Punch`, `Stereo Field`) showing all audio metrics concisely without educational warning paragraphs.
 - **`precise` Mode (Default):** Complete audio engineering specifications, decibel notations (`dBFS`, `dBTP`), exact units (`LUFS`, `LU`), ITU-R BS.1770-4 standards, and mastering warnings (DAC clipping risks, streaming ceiling target overshoots, mono cancellation hazards).
-- **Interactive Clickable HTML Report:** Generates standalone HTML comparison reports featuring native `<details><summary>` accordions that can be clicked to expand and collapse shared sections and edit breakdowns.
-- **ANSI Terminal Colors:** Full color-coded output with automatic TTY and `NO_COLOR` environment detection.
+- **Interactive Clickable HTML Report:** Generates standalone, XSS-safe HTML comparison reports honoring `--mode` (`simple` / `precise`), featuring native `<details><summary>` accordions for Mix Comparison / Mastering Audit deltas, 4-band spectral shifts, arrangement overview, and shared sections.
+- **ANSI Terminal Colors:** Full color-coded output with ANSI-aware column alignment and automatic TTY / `NO_COLOR` environment detection.
 
 ### 7. Real-Time Terminal Progress Feedback
 - Step-by-step progress tracking across the 6-stage audio analysis pipeline for both reference and target tracks.
@@ -166,8 +166,8 @@ audiodelta analyzing tracks [precise mode]...
   Channel Format:   Stereo (2 ch)
   Estimated BPM:    126.0
   Estimated Key:    D min
-  Loudness (LUFS):  -18.4 LUFS   | LRA: 8.2 LU
-  Sample Peak:      -2.10 dBFS   | True Peak: -1.85 dBTP
+  Loudness (LUFS):  -18.4 LUFS        | LRA: 8.2 LU
+  Sample Peak:      -2.10 dBFS        | True Peak: -1.85 dBTP
   Dynamic Punch:    14.20 dB Crest Factor (True Peak / RMS)
   Stereo Field:     Global Corr: +0.94 | M/S Energy Ratio: -15.1 dB
   Phase Stability:  Min Window:  +0.71 | Negative Windows: 0.0%
@@ -182,8 +182,8 @@ audiodelta analyzing tracks [precise mode]...
   Channel Format:   Stereo (2 ch)
   Estimated BPM:    126.0
   Estimated Key:    D min
-  Loudness (LUFS):  -9.1 LUFS    | LRA: 4.8 LU
-  Sample Peak:      0.00 dBFS    | True Peak: +0.42 dBTP
+  Loudness (LUFS):  -9.1 LUFS         | LRA: 4.8 LU
+  Sample Peak:      0.00 dBFS         | True Peak: +0.42 dBTP
   Dynamic Punch:    8.90 dB Crest Factor (True Peak / RMS)
   Stereo Field:     Global Corr: +0.89 | M/S Energy Ratio: -12.4 dB
   Phase Stability:  Min Window:  +0.55 | Negative Windows: 0.0%
@@ -336,7 +336,7 @@ Generate an interactive report and automatically launch it in your default web b
 python main.py mix.wav master.wav --html comparison.html --open-html
 ```
 
-The exported HTML file uses responsive CSS and native `<details><summary>` tags so you can click to expand and collapse every shared section, mix delta, and arrangement edit.
+The exported HTML file uses responsive CSS and native `<details><summary>` tags so you can click to expand and collapse the mix comparison/mastering audit, arrangement overview, and shared sections.
 
 ---
 
@@ -408,13 +408,13 @@ pytest -v
 
 ### Test Coverage Highlights
 - **`tests/testmodels.py`:** Dataclass structures, default types, and property initializations.
-- **`tests/testutils.py`:** Centisecond time formatting, interval subtraction arithmetic, `ProgressBar` TTY logic, ANSI `Colors` formatting, and C-level stderr suppression.
-- **`tests/testpeak.py`:** Polyphase 48-tap FIR interpolation validation, inter-sample true-peak overshoot detection ($> 0.0\text{ dBTP}$), high sample rate fallback ($> 96\text{ kHz}$), chunking loops, and progress callbacks.
-- **`tests/teststereo.py`:** Mono (1D and 2D arrays), perfect dual-mono ($+1.0$), complete anti-phase ($-1.0$), decorrelated orthogonal stereo ($0.0$), and phase cancellation fallback to single-channel routing.
-- **`tests/testfeatures.py`:** Key profile estimation across all 12 major and minor modes, Welch PSD spectral power distributions, and MFCC CMVN zero-mean normalizations.
-- **`tests/testsnippets.py`:** Feature matrix time-stretching, diagonal cross-correlation run extraction, offset alignment deduplication, tempo scaling ($0.5\times, 1.0\times, 2.0\times$), contiguous snippet consolidation, and verification that distinct unrelated songs yield zero false-positive matches.
+- **`tests/testutils.py`:** Centisecond time formatting, interval subtraction arithmetic, `ProgressBar` TTY line clearing, ANSI `Colors` / `ansi_ljust` alignment, and C-level stderr suppression.
+- **`tests/testpeak.py`:** Polyphase 48-tap FIR interpolation validation, inter-sample true-peak overshoot detection ($> 0.0\text{ dBTP}$), high sample rate fallback ($> 96\text{ kHz}$), `NaN`/`Inf` sanitization, silence fast-path, chunking loops, and progress callbacks.
+- **`tests/teststereo.py`:** Mono (1D and 2D arrays), perfect dual-mono ($+1.0$), complete and partial anti-phase sliding windows ($-1.0$), decorrelated orthogonal stereo ($0.0$), and phase cancellation fallback to the stronger single channel.
+- **`tests/testfeatures.py`:** Key profile estimation across major and minor modes, Welch PSD spectral power distributions, MFCC CMVN normalizations, silent crest factor handling, and path validation.
+- **`tests/testsnippets.py`:** Feature matrix time-stretching, diagonal cross-correlation run extraction, offset continuity validation, BPM jitter and octave-flip resilience, 2x tempo-scaled similarity alignment, contiguous snippet consolidation, and verification that distinct unrelated songs yield zero false-positive matches.
 - **`tests/testcoverage.py`:** Bipartite non-overlapping allocation, interval subtraction verification, and structural edit discovery.
-- **`tests/testreport.py`:** Output verification confirming both simple and precise modes print all metrics, overhauled wording (`Song A in Song B`), and interactive HTML report generation with clickable `<details>` and `<summary>` tags.
+- **`tests/testreport.py`:** Output verification confirming both `simple` and `precise` modes, ANSI column alignment, `None` LUFS/LRA safety, HTML escaping, and interactive HTML report generation with clickable `<details>` and `<summary>` tags.
 - **`tests/testintegration.py`:** End-to-end execution of synthetic audio analysis, report generation, `--html` export, and CLI exit codes for valid and invalid argument sets.
 
 ---
@@ -427,10 +427,10 @@ audiodelta/
 │   ├── __init__.py      # Public exports and package definition
 │   ├── constants.py     # Filter taps, frequency limits, pitch profiles
 │   ├── models.py        # Dataclasses (MatchedSnippet, StereoAudit, TrackAnalysis)
-│   ├── utils.py         # Time formatting, interval arithmetic, colors, progress bars
+│   ├── utils.py         # Time formatting, interval arithmetic, ANSI colors, progress bars
 │   ├── peak.py          # Sample peak and polyphase FIR true-peak engine
 │   ├── stereo.py        # Stereo field, sliding correlation, and mid/side analysis
-│   ├── features.py      # Welch PSD, key detection, centered chroma, track analysis
+│   ├── features.py      # Welch PSD, key detection, CQT chroma & CMVN MFCC, track analysis
 │   ├── snippets.py      # Cross-correlation, suppression, and consolidation
 │   ├── coverage.py      # Bipartite interval subtraction allocator
 │   ├── report.py        # Dual-mode console reports and interactive HTML generation
@@ -438,17 +438,16 @@ audiodelta/
 ├── tests/
 │   ├── __init__.py
 │   ├── testmodels.py    # Dataclass initialization and field validation tests
-│   ├── testutils.py     # Time formatting, interval subtraction, and color tests
+│   ├── testutils.py     # Time formatting, interval subtraction, and ANSI color tests
 │   ├── testpeak.py      # Sample peak and true-peak DSP oversampling tests
 │   ├── teststereo.py    # Mono, stereo, anti-phase, and multichannel tests
-│   ├── testfeatures.py  # Key estimation, spectral balance, and centered chroma tests
-│   ├── testsnippets.py  # Feature resampling, consolidation, and false-positive tests
+│   ├── testfeatures.py  # Key estimation, spectral balance, and feature extraction tests
+│   ├── testsnippets.py  # Feature resampling, consolidation, and tempo-scaling tests
 │   ├── testcoverage.py  # Bipartite non-overlapping allocation and edit gap tests
 │   ├── testreport.py    # Output format validation and HTML report tests
 │   └── testintegration.py # End-to-end integration and CLI pipeline tests
+├── API.md               # Python API reference documentation
 ├── main.py              # Top-level executable runner
-├── pytest.ini           # Pytest test discovery configuration
-├── .gitignore           # Ignored files, virtual environments, and caches
 └── README.md            # Project documentation and usage guide
 ```
 
@@ -456,4 +455,4 @@ audiodelta/
 
 ## License
 
-MIT License. Engineered for open source audio quality control, production, and mastering research.
+MIT License.
