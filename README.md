@@ -15,6 +15,13 @@
 
 ---
 
+## Screenshots
+
+![Screenshot 1](screenshots/Screenshot-1.png)
+
+![Screenshot 2](screenshots/Screenshot-2.png)
+---
+
 ## Setup
 
 ### Requirements
