@@ -47,7 +47,8 @@ def consolidate_snippets(
         a_gap = current.a_start - prev.a_end
         b_gap = current.b_start - prev.b_end
         ratio_diff = abs(current.speed_ratio - prev.speed_ratio)
-        offset_drift = abs(b_gap - prev.speed_ratio * a_gap)
+        slope = 1.0 / max(prev.speed_ratio, EPS)
+        offset_drift = abs(b_gap - slope * a_gap)
 
         if (
             abs(a_gap) <= tolerance
@@ -96,18 +97,17 @@ def _scan_diagonals(
     progress_prefix: str = "  Cross-correlating snippets"
 ) -> List[MatchedSnippet]:
     """
-    Scans feasible similarity matrix diagonals for a given speed ratio and applies
-    competitive non-maximum suppression and contiguous consolidation.
+    Scans feasible similarity matrix diagonals for a given speed ratio (BPM_B / BPM_A)
+    and applies competitive non-maximum suppression and contiguous consolidation.
     """
     hop_sec = HOP_LENGTH / ANALYSIS_SR
     min_frames = max(1, int(round(min_duration / hop_sec)))
     smooth_frames = max(1, min(int(round(1.0 / hop_sec)), min_frames))
 
     if abs(speed_ratio - 1.0) >= 0.005:
-        inv_ratio = 1.0 / speed_ratio
-        b_combined = resample_feature_matrix(b.combined_features, inv_ratio)
-        b_chroma = resample_feature_matrix(b.chroma_features, inv_ratio)
-        b_timbral = resample_feature_matrix(b.timbral_features, inv_ratio)
+        b_combined = resample_feature_matrix(b.combined_features, speed_ratio)
+        b_chroma = resample_feature_matrix(b.chroma_features, speed_ratio)
+        b_timbral = resample_feature_matrix(b.timbral_features, speed_ratio)
     else:
         speed_ratio = 1.0
         b_combined = b.combined_features
@@ -163,13 +163,13 @@ def _scan_diagonals(
 
             a_start = min(a.duration, ia_start * hop_sec)
             a_end = min(a.duration, ia_end * hop_sec)
-            b_start = min(b.duration, ib_start * hop_sec * speed_ratio)
-            b_end = min(b.duration, ib_end * hop_sec * speed_ratio)
+            b_start = min(b.duration, ib_start * hop_sec / speed_ratio)
+            b_end = min(b.duration, ib_end * hop_sec / speed_ratio)
 
             dur_a = a_end - a_start
             dur_b = b_end - b_start
 
-            if min(dur_a, dur_b) < max(0.5, min_duration - hop_sec):
+            if dur_a < max(0.5, min_duration - hop_sec) or dur_b < 0.5:
                 continue
 
             a_stop = min(a.chroma_features.shape[1], ia_end)
@@ -212,10 +212,12 @@ def _scan_diagonals(
     # Suppress redundant shadow crossings unless they represent an extended distinct hook.
     for cand in candidates:
         suppress = False
-        cand_c = cand.b_start - cand.speed_ratio * cand.a_start
+        cand_slope = 1.0 / max(cand.speed_ratio, EPS)
+        cand_c = cand.b_start - cand_slope * cand.a_start
 
         for kept in filtered:
-            kept_c = kept.b_start - kept.speed_ratio * kept.a_start
+            kept_slope = 1.0 / max(kept.speed_ratio, EPS)
+            kept_c = kept.b_start - kept_slope * kept.a_start
             ov_a = max(0.0, min(cand.a_end, kept.a_end) - max(cand.a_start, kept.a_start))
             ov_b = max(0.0, min(cand.b_end, kept.b_end) - max(cand.b_start, kept.b_start))
 

@@ -206,7 +206,7 @@ def test_generate_html_report_clickable_details():
 
 
 def test_generate_html_report_handles_none_loudness_and_escapes_html():
-    t_a = build_sample_analysis("<script>alert(1)</script>.wav")
+    t_a = build_sample_analysis("<img src=x onerror='alert(1)'>.wav")
     t_b = build_sample_analysis("master & final.wav")
     t_a.lufs = None
     t_a.lra = None
@@ -220,8 +220,8 @@ def test_generate_html_report_handles_none_loudness_and_escapes_html():
 
         assert nested_file.exists()
         content = nested_file.read_text(encoding="utf-8")
-        assert "<script>alert(1)</script>" not in content
-        assert "&lt;script&gt;alert(1)&lt;/script&gt;.wav" in content
+        assert "<img src=x" not in content
+        assert "&lt;img src=x onerror=&#x27;alert(1)&#x27;&gt;.wav" in content
         assert "master &amp; final.wav" in content
         assert "N/A" in content
         assert "<summary>Mix and Mastering Audit (Click to collapse/expand)</summary>" in content

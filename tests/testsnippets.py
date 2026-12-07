@@ -6,6 +6,7 @@ and competitive non-maximum suppression.
 from pathlib import Path
 import numpy as np
 import pytest
+from scipy.ndimage import uniform_filter1d
 
 from core.coverage import compute_verified_coverage
 from core.models import MatchedSnippet, StereoAudit, TrackAnalysis
@@ -89,6 +90,14 @@ def build_mock_track(duration: float, features: np.ndarray, bpm: float = 120.0) 
     )
 
 
+def _build_smooth_features(seed: int, frames: int) -> np.ndarray:
+    rng = np.random.RandomState(seed)
+    raw = rng.randn(25, frames).astype(np.float32)
+    smooth = uniform_filter1d(raw, size=6, axis=1, mode="nearest")
+    smooth /= np.maximum(np.linalg.norm(smooth, axis=0, keepdims=True), 1e-9)
+    return smooth
+
+
 def test_find_snippets_empty():
     t1 = build_mock_track(10.0, np.empty((25, 0), dtype=np.float32))
     t2 = build_mock_track(10.0, np.empty((25, 0), dtype=np.float32))
@@ -113,11 +122,9 @@ def test_find_snippets_identical_tracks():
 
 
 def test_find_snippets_resists_bpm_jitter_and_octave_flip():
-    rng = np.random.RandomState(7)
     hop_sec = 2048 / 22050
     frames = int(60.0 / hop_sec)
-    features = rng.randn(25, frames).astype(np.float32)
-    features /= np.linalg.norm(features, axis=0, keepdims=True)
+    features = _build_smooth_features(7, frames)
 
     # Identical audio features, but beat_track reported slight jitter or octave error
     t1 = build_mock_track(60.0, features, bpm=120.0)
@@ -136,34 +143,38 @@ def test_find_snippets_resists_bpm_jitter_and_octave_flip():
 
 
 def test_find_snippets_true_tempo_scaling_2x():
-    rng = np.random.RandomState(11)
     hop_sec = 2048 / 22050
     frames_a = int(30.0 / hop_sec)
-    feat_a = rng.randn(25, frames_a).astype(np.float32)
-    feat_a /= np.linalg.norm(feat_a, axis=0, keepdims=True)
-
-    # Track B is genuinely half-speed (2x duration, half BPM -> speed_ratio = 2.0 in b_dur / a_dur)
-    # Wait: if b.bpm / a.bpm = 0.5, speed_ratio = 0.5; here b has 2x frames so b plays 2x slower (ratio = 0.5 BPM, 2x duration)
-    feat_b = resample_feature_matrix(feat_a, 2.0)
+    feat_a = _build_smooth_features(11, frames_a)
     t1 = build_mock_track(30.0, feat_a, bpm=120.0)
-    t2 = build_mock_track(60.0, feat_b, bpm=60.0)
 
-    # Wait: b.bpm / a.bpm = 0.5, and inv_ratio = 1.0 / 0.5 = 2.0?
-    # Let's match 2.0x speed where b.bpm = 240.0 and feat_b has 0.5x frames (twice as fast),
-    # OR b.bpm = 60.0 with 2.0x frames -> resample(b, 1 / 0.5 = 2.0) wouldn't shrink it;
-    # resample(b, 1 / 2.0 = 0.5) shrinks 2x frames back to 1x! So test b with 0.5x duration & 240 BPM,
-    # or b with 2.0x duration & 60 BPM.
-    # For b playing 2x faster (half duration, 240 BPM): speed_ratio = 2.0, inv_ratio = 0.5... wait:
-    # Actually b has 0.5x frames, so inv_ratio = 2.0 expands b back to frames_a!
+    # Double-speed track: 240 BPM, 15.0s duration, 0.5x frames
     feat_b_fast = resample_feature_matrix(feat_a, 0.5)
     t_fast = build_mock_track(15.0, feat_b_fast, bpm=240.0)
 
-    matches = find_snippets(t1, t_fast, min_duration=3.0, sim_threshold=0.72, show_progress=False)
-    assert len(matches) >= 1
-    best = matches[0]
-    assert pytest.approx(best.speed_ratio, abs=0.02) == 2.0
-    assert best.harmonic_similarity >= 0.85
-    assert best.timbral_similarity >= 0.85
+    matches_fast = find_snippets(t1, t_fast, min_duration=3.0, sim_threshold=0.72, show_progress=False)
+    assert len(matches_fast) >= 1
+    best_fast = matches_fast[0]
+    assert pytest.approx(best_fast.speed_ratio, abs=0.02) == 2.0
+    assert best_fast.harmonic_similarity >= 0.85
+    assert best_fast.timbral_similarity >= 0.85
+
+    sec_a, sec_b, pct_a, pct_b, _, _ = compute_verified_coverage(t1.duration, t_fast.duration, matches_fast)
+    assert pct_a >= 95.0
+    assert pct_b >= 95.0
+    assert pytest.approx(sec_a, abs=1.0) == 30.0
+    assert pytest.approx(sec_b, abs=1.0) == 15.0
+
+    # Half-speed track: 60 BPM, 60.0s duration, 2.0x frames
+    feat_b_slow = resample_feature_matrix(feat_a, 2.0)
+    t_slow = build_mock_track(60.0, feat_b_slow, bpm=60.0)
+
+    matches_slow = find_snippets(t1, t_slow, min_duration=3.0, sim_threshold=0.72, show_progress=False)
+    assert len(matches_slow) >= 1
+    best_slow = matches_slow[0]
+    assert pytest.approx(best_slow.speed_ratio, abs=0.02) == 0.5
+    assert best_slow.harmonic_similarity >= 0.85
+    assert best_slow.timbral_similarity >= 0.85
 
 
 def test_find_snippets_unrelated_tracks_no_false_positives():

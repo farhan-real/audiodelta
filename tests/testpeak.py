@@ -94,6 +94,7 @@ def test_compute_peak_large_array_chunking_with_callback():
 
     sp, tp = compute_peak_and_true_peak(y, sr, progress_callback=callback)
     assert pytest.approx(sp, abs=1e-4) == 0.95
-    assert tp >= 0.95
+    assert tp >= sp
+    assert pytest.approx(tp, abs=1e-4) == 0.95
     assert len(calls) >= 2
     assert calls[-1][0] == calls[-1][1]

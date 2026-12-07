@@ -43,29 +43,31 @@ def compute_verified_coverage(
     sorted_matches = sorted(matches, key=lambda x: (x.composite_similarity * x.duration_a), reverse=True)
 
     for m in sorted_matches:
-        r = m.speed_ratio
-        if r <= EPS:
+        if m.speed_ratio <= EPS:
             continue
+
+        # speed_ratio = BPM_B / BPM_A, so 1 second in A maps to (1 / speed_ratio) seconds in B
+        slope = 1.0 / m.speed_ratio
 
         a_s = max(0.0, m.a_start)
         a_e = min(a_dur, m.a_end)
         if a_e <= a_s:
             continue
 
-        c = m.b_start - r * m.a_start
+        c = m.b_start - slope * m.a_start
         unclaimed_a = subtract_intervals((a_s, a_e), claimed_a)
 
         for ua_s, ua_e in unclaimed_a:
-            ub_s = max(0.0, r * ua_s + c)
-            ub_e = min(b_dur, r * ua_e + c)
+            ub_s = max(0.0, slope * ua_s + c)
+            ub_e = min(b_dur, slope * ua_e + c)
             if ub_e <= ub_s:
                 continue
 
             valid_b = subtract_intervals((ub_s, ub_e), claimed_b)
 
             for vb_s, vb_e in valid_b:
-                va_s = max(0.0, (vb_s - c) / r)
-                va_e = min(a_dur, (vb_e - c) / r)
+                va_s = max(0.0, (vb_s - c) / slope)
+                va_e = min(a_dur, (vb_e - c) / slope)
 
                 if (va_e - va_s) >= 0.5 and (vb_e - vb_s) >= 0.5:
                     claimed_a = _merge_interval(claimed_a, (va_s, va_e))

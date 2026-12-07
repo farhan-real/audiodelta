@@ -242,13 +242,19 @@ def test_suppress_c_stderr_setup_failure_cleanup(monkeypatch):
 def test_suppress_c_stderr_setup_failure_after_open(monkeypatch):
     closed_fds = []
     real_close = os.close
+    real_dup2 = os.dup2
+    raised = False
 
     def mock_close(fd):
         closed_fds.append(fd)
         real_close(fd)
 
-    def mock_dup2(*args, **kwargs):
-        raise OSError("mock dup2 error")
+    def mock_dup2(oldfd, newfd, *args, **kwargs):
+        nonlocal raised
+        if newfd == 2 and not raised:
+            raised = True
+            raise OSError("mock dup2 error")
+        return real_dup2(oldfd, newfd, *args, **kwargs)
 
     monkeypatch.setattr(sys.stderr, "fileno", lambda: 2)
     monkeypatch.setattr(os, "close", mock_close)
@@ -257,4 +263,5 @@ def test_suppress_c_stderr_setup_failure_after_open(monkeypatch):
     with suppress_c_stderr():
         pass
 
+    assert raised
     assert len(closed_fds) >= 2
