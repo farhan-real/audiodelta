@@ -14,11 +14,21 @@ def test_compute_peak_empty():
     assert tp == 0.0
 
 
-def test_compute_peak_silence():
+def test_compute_peak_silence_with_callback():
+    calls = []
     y = np.zeros(4096, dtype=np.float32)
-    sp, tp = compute_peak_and_true_peak(y, 44100)
+    sp, tp = compute_peak_and_true_peak(y, 44100, progress_callback=lambda c, t: calls.append((c, t)))
     assert sp == 0.0
     assert tp == 0.0
+    assert calls == [(1, 1)]
+
+
+def test_compute_peak_sanitizes_non_finite():
+    y = np.array([0.2, np.nan, -0.4, np.inf, -np.inf, 0.1], dtype=np.float32)
+    sp, tp = compute_peak_and_true_peak(y, 44100)
+    assert np.isfinite(sp)
+    assert np.isfinite(tp)
+    assert pytest.approx(sp, abs=1e-4) == 0.4
 
 
 def test_compute_peak_dc_offset():

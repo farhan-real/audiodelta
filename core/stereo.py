@@ -3,11 +3,52 @@ Stereo phase correlation, Mid/Side ratio, and mono fold-down compatibility audit
 """
 
 import math
-from typing import Tuple
+from typing import List, Tuple
 import numpy as np
 
 from core.constants import EPS
 from core.models import StereoAudit
+
+
+def _compute_block_correlations(
+    left: np.ndarray,
+    right: np.ndarray,
+    win_size: int,
+    block_batch: int = 512
+) -> Tuple[float, int, int]:
+    """
+    Computes sliding correlation statistics over non-overlapping blocks of size win_size
+    in bounded memory batches. Returns (min_corr, neg_count, active_count).
+    """
+    n_blocks = len(left) // win_size
+    if n_blocks == 0:
+        return 1.0, 0, 0
+
+    usable = n_blocks * win_size
+    l_blocks = left[:usable].reshape(n_blocks, win_size)
+    r_blocks = right[:usable].reshape(n_blocks, win_size)
+
+    min_corr = 1.0
+    neg_count = 0
+    active_count = 0
+
+    for start in range(0, n_blocks, block_batch):
+        lb = l_blocks[start : start + block_batch]
+        rb = r_blocks[start : start + block_batch]
+
+        p_l = np.sum(lb * lb, axis=1)
+        p_r = np.sum(rb * rb, axis=1)
+        active = ((p_l / win_size) > 1e-6) & ((p_r / win_size) > 1e-6)
+
+        if np.any(active):
+            cross = np.sum(lb[active] * rb[active], axis=1)
+            denom = np.sqrt(p_l[active] * p_r[active]) + EPS
+            corrs = np.clip(cross / denom, -1.0, 1.0)
+            min_corr = min(min_corr, float(np.min(corrs)))
+            neg_count += int(np.sum(corrs < 0.0))
+            active_count += int(corrs.size)
+
+    return min_corr, neg_count, active_count
 
 
 def evaluate_stereo_field(y_raw: np.ndarray, sr: int) -> Tuple[StereoAudit, np.ndarray]:
@@ -56,31 +97,35 @@ def evaluate_stereo_field(y_raw: np.ndarray, sr: int) -> Tuple[StereoAudit, np.n
     ms_ratio = float(10 * math.log10(max(e_side, EPS) / max(e_mid, EPS)))
     mono_loss = float(10 * math.log10(max(e_mid, EPS) / max(e_stereo_avg, EPS)))
 
-    # Windowed correlation tracking (100 ms sliding window, 50% overlap)
+    # Vectorized 100 ms sliding window correlation with 50% overlap
     win_size = max(512, int(sr * 0.100))
+    if win_size % 2 != 0:
+        win_size += 1
     hop = win_size // 2
-    window_corrs = []
 
-    for start in range(0, n_samples - win_size + 1, hop):
-        lw = left[start : start + win_size]
-        rw = right[start : start + win_size]
-        p_lw = np.sum(lw ** 2)
-        p_rw = np.sum(rw ** 2)
+    if n_samples >= win_size:
+        min0, neg0, act0 = _compute_block_correlations(left, right, win_size)
+        min1, neg1, act1 = _compute_block_correlations(left[hop:], right[hop:], win_size)
 
-        if (p_lw / win_size) > 1e-6 and (p_rw / win_size) > 1e-6:
-            r = np.sum(lw * rw) / (np.sqrt(p_lw * p_rw) + EPS)
-            window_corrs.append(float(r))
-
-    if window_corrs:
-        min_win_corr = float(np.min(window_corrs))
-        pct_negative = float(np.mean(np.array(window_corrs) < 0.0) * 100.0)
+        total_active = act0 + act1
+        if total_active > 0:
+            active_mins: List[float] = []
+            if act0 > 0:
+                active_mins.append(min0)
+            if act1 > 0:
+                active_mins.append(min1)
+            min_win_corr = float(min(active_mins))
+            pct_negative = float(((neg0 + neg1) / total_active) * 100.0)
+        else:
+            min_win_corr = global_corr
+            pct_negative = 0.0
     else:
         min_win_corr = global_corr
         pct_negative = 0.0
 
     # Protected mono downmix for feature extraction
-    if e_mid < 0.01 * (e_left + EPS):
-        y_mono = left.astype(np.float32)
+    if e_mid < 0.01 * (max(e_left, e_right) + EPS):
+        y_mono = (left if e_left >= e_right else right).astype(np.float32)
         fallback_used = True
     else:
         y_mono = mid.astype(np.float32)

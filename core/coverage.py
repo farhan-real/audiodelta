@@ -8,6 +8,22 @@ from core.models import MatchedSnippet
 from core.utils import subtract_intervals
 
 
+def _merge_interval(
+    claimed: List[Tuple[float, float]],
+    new_iv: Tuple[float, float]
+) -> List[Tuple[float, float]]:
+    """Inserts a new interval and merges any overlapping/adjacent intervals."""
+    claimed.append(new_iv)
+    claimed.sort(key=lambda x: x[0])
+    merged = [claimed[0]]
+    for s, e in claimed[1:]:
+        if s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
 def compute_verified_coverage(
     a_dur: float,
     b_dur: float,
@@ -28,41 +44,32 @@ def compute_verified_coverage(
 
     for m in sorted_matches:
         r = m.speed_ratio
-        c = m.b_start - r * m.a_start
+        if r <= EPS:
+            continue
 
-        unclaimed_a = subtract_intervals((m.a_start, m.a_end), claimed_a)
+        a_s = max(0.0, m.a_start)
+        a_e = min(a_dur, m.a_end)
+        if a_e <= a_s:
+            continue
+
+        c = m.b_start - r * m.a_start
+        unclaimed_a = subtract_intervals((a_s, a_e), claimed_a)
 
         for ua_s, ua_e in unclaimed_a:
-            ub_s = r * ua_s + c
-            ub_e = r * ua_e + c
+            ub_s = max(0.0, r * ua_s + c)
+            ub_e = min(b_dur, r * ua_e + c)
+            if ub_e <= ub_s:
+                continue
 
             valid_b = subtract_intervals((ub_s, ub_e), claimed_b)
 
             for vb_s, vb_e in valid_b:
-                va_s = (vb_s - c) / r
-                va_e = (vb_e - c) / r
+                va_s = max(0.0, (vb_s - c) / r)
+                va_e = min(a_dur, (vb_e - c) / r)
 
-                if (va_e - va_s) >= 0.5:
-                    claimed_a.append((va_s, va_e))
-                    claimed_b.append((vb_s, vb_e))
-
-                    claimed_a = sorted(claimed_a, key=lambda x: x[0])
-                    merged_a = [claimed_a[0]]
-                    for s, e in claimed_a[1:]:
-                        if s <= merged_a[-1][1]:
-                            merged_a[-1] = (merged_a[-1][0], max(merged_a[-1][1], e))
-                        else:
-                            merged_a.append((s, e))
-                    claimed_a = merged_a
-
-                    claimed_b = sorted(claimed_b, key=lambda x: x[0])
-                    merged_b = [claimed_b[0]]
-                    for s, e in claimed_b[1:]:
-                        if s <= merged_b[-1][1]:
-                            merged_b[-1] = (merged_b[-1][0], max(merged_b[-1][1], e))
-                        else:
-                            merged_b.append((s, e))
-                    claimed_b = merged_b
+                if (va_e - va_s) >= 0.5 and (vb_e - vb_s) >= 0.5:
+                    claimed_a = _merge_interval(claimed_a, (va_s, va_e))
+                    claimed_b = _merge_interval(claimed_b, (vb_s, vb_e))
 
     covered_sec_a = sum(e - s for s, e in claimed_a)
     covered_sec_b = sum(e - s for s, e in claimed_b)

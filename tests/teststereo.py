@@ -71,6 +71,34 @@ def test_evaluate_stereo_antiphase_fallback():
     assert np.allclose(mono, signal, atol=1e-4)
 
 
+def test_evaluate_stereo_antiphase_selects_stronger_channel():
+    sr = 44100
+    t = np.linspace(0, 1.0, sr, endpoint=False)
+    signal = np.sin(2 * np.pi * 440 * t)
+    left = 0.85 * signal
+    right = -0.95 * signal
+    y = np.vstack([left, right])
+    audit, mono = evaluate_stereo_field(y, sr)
+
+    assert audit.mono_fallback_used
+    assert np.allclose(mono, right, atol=1e-4)
+
+
+def test_evaluate_stereo_partial_antiphase_sliding_windows():
+    sr = 44100
+    t = np.linspace(0, 1.0, sr, endpoint=False)
+    seg = np.sin(2 * np.pi * 440 * t)
+    # First half in-phase, second half anti-phase
+    half = sr // 2
+    left = seg.copy()
+    right = np.concatenate([seg[:half], -seg[half:]])
+    y = np.vstack([left, right])
+
+    audit, _ = evaluate_stereo_field(y, sr)
+    assert pytest.approx(audit.min_window_correlation, abs=0.05) == -1.0
+    assert 35.0 <= audit.pct_negative_windows <= 65.0
+
+
 def test_evaluate_stereo_decorrelated():
     sr = 44100
     t = np.linspace(0, 1, sr, endpoint=False)

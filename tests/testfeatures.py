@@ -75,7 +75,6 @@ def test_extract_features_sine_normalizations():
     assert c.shape[1] > 0
     assert c.shape[1] == m.shape[1] == comb.shape[1]
 
-    # Verify column Euclidean norms are approximately 1.0
     c_norms = np.linalg.norm(c, axis=0)
     assert np.allclose(c_norms, 1.0, atol=1e-3)
 
@@ -89,6 +88,23 @@ def test_extract_features_sine_normalizations():
 def test_analyze_track_missing_file():
     with pytest.raises(FileNotFoundError):
         analyze_track(Path("non_existent_audio_file.wav"))
+
+
+def test_analyze_track_directory_path():
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        with pytest.raises(ValueError):
+            analyze_track(Path(tmp_dir))
+
+
+def test_analyze_track_silence_crest_factor():
+    sr = 22050
+    silence = np.zeros((sr, 2), dtype=np.float32)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        wav_path = Path(tmp_dir) / "silence.wav"
+        sf.write(str(wav_path), silence, sr)
+        analysis = analyze_track(wav_path, show_progress=False)
+        assert analysis.crest_factor_db == 0.0
+        assert analysis.lufs is None
 
 
 def test_analyze_track_synthetic_wav_with_and_without_progress(capsys):

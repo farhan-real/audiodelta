@@ -13,6 +13,7 @@ from core.report import (
     print_snippet_report,
     print_track_card,
 )
+from core.utils import visible_len
 
 
 def build_sample_analysis(name: str = "track.wav", lufs: float = -14.0) -> TrackAnalysis:
@@ -82,13 +83,20 @@ def test_track_card_simple_mode(capsys):
     assert "ITU-R" not in out
 
 
-def test_track_card_color_formatting(capsys):
+def test_track_card_color_formatting_and_alignment(capsys):
     track = build_sample_analysis("color_track.wav")
     print_track_card("SONG A", track, mode="precise", use_color=True)
-    out = capsys.readouterr().out
-    assert "\033[" in out
-    # Verifies color escape codes enclose the values
-    assert "\033[1;33m" in out or "\033[1;36m" in out
+    out_color = capsys.readouterr().out
+    assert "\033[" in out_color
+    assert "\033[1;33m" in out_color or "\033[1;36m" in out_color
+
+    print_track_card("SONG A", track, mode="precise", use_color=False)
+    out_plain = capsys.readouterr().out
+
+    color_lines = [line for line in out_color.splitlines() if "Loudness (LUFS):" in line or "Sample Peak:" in line]
+    plain_lines = [line for line in out_plain.splitlines() if "Loudness (LUFS):" in line or "Sample Peak:" in line]
+    assert len(color_lines) == 2
+    assert [visible_len(l) for l in color_lines] == [len(l) for l in plain_lines]
 
 
 def test_mix_deltas_simple_mode_avoids_explanations(capsys):
@@ -190,7 +198,31 @@ def test_generate_html_report_clickable_details():
         assert report_file.exists()
         content = report_file.read_text(encoding="utf-8")
         assert "<details open>" in content
+        assert "<summary>Mix Comparison (Click to collapse/expand)</summary>" in content
         assert "<summary>Arrangement Overview (Click to collapse/expand)</summary>" in content
         assert "<summary>Shared Sections (1 detected &bull; Click to collapse/expand)</summary>" in content
         assert "Song A in Song B:" in content
         assert "94.0%" in content
+
+
+def test_generate_html_report_handles_none_loudness_and_escapes_html():
+    t_a = build_sample_analysis("<script>alert(1)</script>.wav")
+    t_b = build_sample_analysis("master & final.wav")
+    t_a.lufs = None
+    t_a.lra = None
+    t_b.lufs = None
+    t_b.lra = None
+    t_b.true_peak_dbtp = 0.25
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        nested_file = Path(tmp_dir) / "nested" / "report.html"
+        generate_html_report(t_a, t_b, [], nested_file, mode="precise", auto_open=False)
+
+        assert nested_file.exists()
+        content = nested_file.read_text(encoding="utf-8")
+        assert "<script>alert(1)</script>" not in content
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;.wav" in content
+        assert "master &amp; final.wav" in content
+        assert "N/A" in content
+        assert "<summary>Mix and Mastering Audit (Click to collapse/expand)</summary>" in content
+        assert "WARNING" in content

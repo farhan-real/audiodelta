@@ -2,7 +2,6 @@
 Cross-correlation, slope-aware snippet detection, and competitive non-maximum suppression.
 """
 
-import math
 from typing import List
 import numpy as np
 from scipy.ndimage import uniform_filter1d
@@ -35,7 +34,7 @@ def consolidate_snippets(
 ) -> List[MatchedSnippet]:
     """
     Consolidates contiguous or adjacent snippet fragments into unified arrangement blocks.
-    Merges segments that share timing continuity in both Song A and Song B.
+    Merges segments that share timing and diagonal offset continuity in both Song A and Song B.
     """
     if not snippets or len(snippets) <= 1:
         return snippets
@@ -48,11 +47,18 @@ def consolidate_snippets(
         a_gap = current.a_start - prev.a_end
         b_gap = current.b_start - prev.b_end
         ratio_diff = abs(current.speed_ratio - prev.speed_ratio)
+        offset_drift = abs(b_gap - prev.speed_ratio * a_gap)
 
-        # Merge if consecutive in both tracks with continuous offset and near-zero gap
-        if abs(a_gap) <= tolerance and abs(b_gap) <= tolerance and ratio_diff < 0.02:
-            total_dur_a = max(current.a_end, prev.a_end) - prev.a_start
-            total_dur_b = max(current.b_end, prev.b_end) - prev.b_start
+        if (
+            abs(a_gap) <= tolerance
+            and abs(b_gap) <= tolerance
+            and offset_drift <= tolerance
+            and ratio_diff < 0.02
+        ):
+            new_a_end = max(current.a_end, prev.a_end)
+            new_b_end = max(current.b_end, prev.b_end)
+            total_dur_a = new_a_end - prev.a_start
+            total_dur_b = new_b_end - prev.b_start
 
             w_prev = max(EPS, prev.duration_a)
             w_curr = max(EPS, current.duration_a)
@@ -64,9 +70,9 @@ def consolidate_snippets(
 
             merged[-1] = MatchedSnippet(
                 a_start=prev.a_start,
-                a_end=max(current.a_end, prev.a_end),
+                a_end=new_a_end,
                 b_start=prev.b_start,
-                b_end=max(current.b_end, prev.b_end),
+                b_end=new_b_end,
                 duration_a=total_dur_a,
                 duration_b=total_dur_b,
                 speed_ratio=prev.speed_ratio,
@@ -80,43 +86,48 @@ def consolidate_snippets(
     return merged
 
 
-def find_snippets(
+def _scan_diagonals(
     a: TrackAnalysis,
     b: TrackAnalysis,
-    min_duration: float = 3.0,
-    sim_threshold: float = 0.72,
-    auto_tempo_scale: bool = True,
-    show_progress: bool = True
+    speed_ratio: float,
+    min_duration: float,
+    sim_threshold: float,
+    show_progress: bool,
+    progress_prefix: str = "  Cross-correlating snippets"
 ) -> List[MatchedSnippet]:
     """
-    Finds matching shared musical snippets between two analyzed tracks with cross-correlation progress.
-    Uses competitive non-maximum suppression to eliminate spurious 3-5s chord repetitions.
+    Scans feasible similarity matrix diagonals for a given speed ratio and applies
+    competitive non-maximum suppression and contiguous consolidation.
     """
-    if a.combined_features.size == 0 or b.combined_features.size == 0:
-        return []
-
     hop_sec = HOP_LENGTH / ANALYSIS_SR
     min_frames = max(1, int(round(min_duration / hop_sec)))
     smooth_frames = max(1, min(int(round(1.0 / hop_sec)), min_frames))
 
-    speed_ratio = 1.0
-    if auto_tempo_scale and a.bpm > 30.0 and b.bpm > 30.0:
-        raw_ratio = b.bpm / a.bpm
-        for target in [1.0, 0.5, 2.0]:
-            if abs(raw_ratio - target) < 0.08:
-                speed_ratio = raw_ratio
-                break
+    if abs(speed_ratio - 1.0) >= 0.005:
+        inv_ratio = 1.0 / speed_ratio
+        b_combined = resample_feature_matrix(b.combined_features, inv_ratio)
+        b_chroma = resample_feature_matrix(b.chroma_features, inv_ratio)
+        b_timbral = resample_feature_matrix(b.timbral_features, inv_ratio)
+    else:
+        speed_ratio = 1.0
+        b_combined = b.combined_features
+        b_chroma = b.chroma_features
+        b_timbral = b.timbral_features
 
-    b_features = resample_feature_matrix(b.combined_features, 1.0 / speed_ratio) if speed_ratio != 1.0 else b.combined_features
+    n_a = a.combined_features.shape[1]
+    n_b = b_combined.shape[1]
+    if min(n_a, n_b) < min_frames:
+        return []
 
-    S = np.clip(a.combined_features.T @ b_features, 0.0, 1.0)
-    n_a, n_b = S.shape
+    S = np.clip(a.combined_features.T @ b_combined, 0.0, 1.0)
+
+    min_diag = -(n_a - min_frames)
+    max_diag = n_b - min_frames
+    diag_indices = range(min_diag, max_diag + 1)
+    total_diags = (max_diag - min_diag) + 1
 
     candidates: List[MatchedSnippet] = []
-    diag_indices = list(range(-(n_a - 1), n_b))
-    total_diags = len(diag_indices)
-
-    bar = ProgressBar(total=total_diags, prefix="  Cross-correlating snippets", length=24) if show_progress else None
+    bar = ProgressBar(total=total_diags, prefix=progress_prefix, length=24) if show_progress else None
 
     for idx, d in enumerate(diag_indices):
         if bar is not None and (idx % 25 == 0 or idx == total_diags - 1):
@@ -135,61 +146,60 @@ def find_snippets(
         ends = np.where(diff == -1)[0]
 
         for s, e in zip(starts, ends):
-            run_len = e - s
-            if run_len >= min_frames:
-                score = float(np.mean(diag[s:e]))
-                if score >= sim_threshold:
-                    if d >= 0:
-                        ia_start, ia_end = s, e
-                        ib_start, ib_end = s + d, e + d
-                    else:
-                        ia_start, ia_end = -d + s, -d + e
-                        ib_start, ib_end = s, e
+            run_len = int(e - s)
+            if run_len < min_frames:
+                continue
 
-                    a_start = min(a.duration, ia_start * hop_sec)
-                    a_end = min(a.duration, ia_end * hop_sec)
-                    b_start = min(b.duration, ib_start * hop_sec * speed_ratio)
-                    b_end = min(b.duration, ib_end * hop_sec * speed_ratio)
+            score = float(np.mean(diag[s:e]))
+            if score < sim_threshold:
+                continue
 
-                    dur_a = a_end - a_start
-                    dur_b = b_end - b_start
+            if d >= 0:
+                ia_start, ia_end = int(s), int(e)
+                ib_start, ib_end = int(s + d), int(e + d)
+            else:
+                ia_start, ia_end = int(-d + s), int(-d + e)
+                ib_start, ib_end = int(s), int(e)
 
-                    if min(dur_a, dur_b) >= max(0.5, min_duration - hop_sec):
-                        frames_a = slice(ia_start, min(a.chroma_features.shape[1], ia_end))
-                        frames_b = slice(
-                            int(round(ib_start * speed_ratio)),
-                            min(b.chroma_features.shape[1], int(round(ib_end * speed_ratio)))
-                        )
+            a_start = min(a.duration, ia_start * hop_sec)
+            a_end = min(a.duration, ia_end * hop_sec)
+            b_start = min(b.duration, ib_start * hop_sec * speed_ratio)
+            b_end = min(b.duration, ib_end * hop_sec * speed_ratio)
 
-                        eval_len = min(
-                            frames_a.stop - frames_a.start,
-                            frames_b.stop - frames_b.start
-                        )
+            dur_a = a_end - a_start
+            dur_b = b_end - b_start
 
-                        if eval_len > 0:
-                            ca = a.chroma_features[:, frames_a.start : frames_a.start + eval_len]
-                            cb = b.chroma_features[:, frames_b.start : frames_b.start + eval_len]
-                            harm_score = float(np.mean(np.sum(ca * cb, axis=0)))
+            if min(dur_a, dur_b) < max(0.5, min_duration - hop_sec):
+                continue
 
-                            ta = a.timbral_features[:, frames_a.start : frames_a.start + eval_len]
-                            tb = b.timbral_features[:, frames_b.start : frames_b.start + eval_len]
-                            timb_score = float(np.mean(np.sum(ta * tb, axis=0)))
-                        else:
-                            harm_score = score
-                            timb_score = score
+            a_stop = min(a.chroma_features.shape[1], ia_end)
+            b_stop = min(b_chroma.shape[1], ib_end)
+            eval_len = min(max(0, a_stop - ia_start), max(0, b_stop - ib_start))
 
-                        candidates.append(MatchedSnippet(
-                            a_start=a_start,
-                            a_end=a_end,
-                            b_start=b_start,
-                            b_end=b_end,
-                            duration_a=dur_a,
-                            duration_b=dur_b,
-                            speed_ratio=speed_ratio,
-                            composite_similarity=score,
-                            harmonic_similarity=float(np.clip(harm_score, 0.0, 1.0)),
-                            timbral_similarity=float(np.clip(timb_score, 0.0, 1.0))
-                        ))
+            if eval_len > 0:
+                ca = a.chroma_features[:, ia_start : ia_start + eval_len]
+                cb = b_chroma[:, ib_start : ib_start + eval_len]
+                harm_score = float(np.mean(np.sum(ca * cb, axis=0)))
+
+                ta = a.timbral_features[:, ia_start : ia_start + eval_len]
+                tb = b_timbral[:, ib_start : ib_start + eval_len]
+                timb_score = float(np.mean(np.sum(ta * tb, axis=0)))
+            else:
+                harm_score = score
+                timb_score = score
+
+            candidates.append(MatchedSnippet(
+                a_start=a_start,
+                a_end=a_end,
+                b_start=b_start,
+                b_end=b_end,
+                duration_a=dur_a,
+                duration_b=dur_b,
+                speed_ratio=speed_ratio,
+                composite_similarity=score,
+                harmonic_similarity=float(np.clip(harm_score, 0.0, 1.0)),
+                timbral_similarity=float(np.clip(timb_score, 0.0, 1.0))
+            ))
 
     if bar is not None:
         bar.finish()
@@ -199,10 +209,7 @@ def find_snippets(
     filtered: List[MatchedSnippet] = []
 
     # Competitive Non-Maximum Suppression:
-    # A single chord progression appearing repeatedly across a track will create hundreds of short
-    # 3-5s diagonal crossings. If an interval in Song A or Song B is already covered by a dominant
-    # continuous arrangement match, suppress short redundant shadow matches unless they represent
-    # a verified, extended repeated section (duration >= 8.0s and similarity >= 0.88).
+    # Suppress redundant shadow crossings unless they represent an extended distinct hook.
     for cand in candidates:
         suppress = False
         cand_c = cand.b_start - cand.speed_ratio * cand.a_start
@@ -212,26 +219,21 @@ def find_snippets(
             ov_a = max(0.0, min(cand.a_end, kept.a_end) - max(cand.a_start, kept.a_start))
             ov_b = max(0.0, min(cand.b_end, kept.b_end) - max(cand.b_start, kept.b_start))
 
-            # Case 1: Same or near-identical diagonal alignment offset
             if abs(cand_c - kept_c) <= max(2 * hop_sec, 0.40):
                 if ov_a / (min(cand.duration_a, kept.duration_a) + EPS) > 0.35:
                     suppress = True
                     break
             else:
-                # Case 2: Different diagonal. Track A's interval is substantially covered by a longer match.
-                # Suppress short chord cross-talk matches unless it is an extended distinct hook.
                 frac_a = ov_a / (cand.duration_a + EPS)
                 frac_b = ov_b / (cand.duration_b + EPS)
 
-                if frac_a > 0.50:
-                    if cand.duration_a < 8.0 or cand.composite_similarity < 0.88:
-                        suppress = True
-                        break
+                if frac_a > 0.50 and (cand.duration_a < 8.0 or cand.composite_similarity < 0.88):
+                    suppress = True
+                    break
 
-                if frac_b > 0.50:
-                    if cand.duration_b < 8.0 or cand.composite_similarity < 0.88:
-                        suppress = True
-                        break
+                if frac_b > 0.50 and (cand.duration_b < 8.0 or cand.composite_similarity < 0.88):
+                    suppress = True
+                    break
 
                 if (frac_a > 0.70) and (frac_b > 0.70):
                     suppress = True
@@ -243,3 +245,67 @@ def find_snippets(
     consolidated = consolidate_snippets(filtered, tolerance=1.5)
     consolidated.sort(key=lambda x: x.a_start)
     return consolidated
+
+
+def _score_matches(matches: List[MatchedSnippet]) -> float:
+    """Computes total confidence-weighted matched duration across non-empty matches."""
+    return sum(m.composite_similarity * m.duration_a for m in matches)
+
+
+def find_snippets(
+    a: TrackAnalysis,
+    b: TrackAnalysis,
+    min_duration: float = 3.0,
+    sim_threshold: float = 0.72,
+    auto_tempo_scale: bool = True,
+    show_progress: bool = True
+) -> List[MatchedSnippet]:
+    """
+    Finds matching shared musical snippets between two analyzed tracks.
+    Evaluates native 1.0x alignment first and falls back to tempo-ratio scaling
+    only when BPM ratios indicate a valid tempo/half-time/double-time transformation
+    that improves overall structural match quality.
+    """
+    if a.combined_features.size == 0 or b.combined_features.size == 0:
+        return []
+
+    matches_unit = _scan_diagonals(
+        a, b,
+        speed_ratio=1.0,
+        min_duration=min_duration,
+        sim_threshold=sim_threshold,
+        show_progress=show_progress
+    )
+
+    candidate_ratio = None
+    if auto_tempo_scale and a.bpm > 30.0 and b.bpm > 30.0:
+        raw_ratio = b.bpm / a.bpm
+        if abs(raw_ratio - 1.0) >= 0.008:
+            for target in [1.0, 0.5, 2.0]:
+                if abs(raw_ratio - target) < 0.08:
+                    candidate_ratio = raw_ratio
+                    break
+
+    if candidate_ratio is None:
+        return matches_unit
+
+    # Skip rescaling when 1.0x already captures >= 85% of the shorter track strongly
+    shorter_dur = min(a.duration, b.duration)
+    if shorter_dur > 0.0 and matches_unit:
+        unit_cov = sum(m.duration_a for m in matches_unit)
+        mean_sim = sum(m.composite_similarity * m.duration_a for m in matches_unit) / max(unit_cov, EPS)
+        if (unit_cov / shorter_dur) >= 0.85 and mean_sim >= 0.85:
+            return matches_unit
+
+    matches_scaled = _scan_diagonals(
+        a, b,
+        speed_ratio=candidate_ratio,
+        min_duration=min_duration,
+        sim_threshold=sim_threshold,
+        show_progress=show_progress,
+        progress_prefix="  Cross-correlating (tempo)"
+    )
+
+    if _score_matches(matches_scaled) > _score_matches(matches_unit) * 1.05:
+        return matches_scaled
+    return matches_unit

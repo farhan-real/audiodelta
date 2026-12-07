@@ -3,14 +3,16 @@ Dual-mode console reporting for audiodelta supporting simple/precise wording,
 vibrant ANSI terminal coloring for numbers and metrics, and interactive HTML generation.
 """
 
+import html
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 import webbrowser
 
 from core.coverage import compute_verified_coverage
 from core.models import MatchedSnippet, TrackAnalysis
 from core.utils import (
     Colors,
+    ansi_ljust,
     c_corr,
     c_delta,
     c_num,
@@ -25,6 +27,12 @@ def _format_key_simple(key: str) -> str:
     if key == "Undetermined":
         return "Unknown"
     return key.replace("maj", "Major").replace("min", "Minor")
+
+
+def _fmt_opt(val: Optional[float], unit: str) -> str:
+    if val is None:
+        return "N/A"
+    return f"{val:.1f} {unit}"
 
 
 def print_track_card(
@@ -92,11 +100,11 @@ def print_track_card(
 
         lufs_str = f"{c_num(f'{t.lufs:.1f}', Colors.BOLD_YELLOW, use_color)} {colorize('LUFS', Colors.DIM, use_color)}" if t.lufs is not None else colorize("N/A", Colors.DIM, use_color)
         lra_str = f"{c_num(f'{t.lra:.1f}', Colors.BOLD_YELLOW, use_color)} {colorize('LU', Colors.DIM, use_color)}" if t.lra is not None else colorize("N/A", Colors.DIM, use_color)
-        print(f"  Loudness (LUFS):  {lufs_str:<18} | LRA: {lra_str}")
+        print(f"  Loudness (LUFS):  {ansi_ljust(lufs_str, 18)} | LRA: {lra_str}")
 
         sp_col = c_peak(t.sample_peak_dbfs, f"{t.sample_peak_dbfs:.2f} dBFS", use_color)
         tp_col = c_peak(t.true_peak_dbtp, f"{t.true_peak_dbtp:.2f} dBTP", use_color)
-        print(f"  Sample Peak:      {sp_col:<18} | True Peak: {tp_col}")
+        print(f"  Sample Peak:      {ansi_ljust(sp_col, 18)} | True Peak: {tp_col}")
         print(f"  Dynamic Punch:    {c_num(f'{t.crest_factor_db:.2f} dB', Colors.BOLD_YELLOW, use_color)} {colorize('Crest Factor (True Peak / RMS)', Colors.DIM, use_color)}")
 
         st = t.stereo
@@ -112,7 +120,7 @@ def print_track_card(
         if st.mono_loss_db < -0.2:
             print(f"  Mono Fold-Down:   {c_num(f'{st.mono_loss_db:.2f} dB', Colors.BOLD_YELLOW, use_color)} Power Loss upon mono sum")
         if st.mono_fallback_used:
-            notice = colorize("  [NOTICE] Severe out-of-phase mono cancellation; Left channel was used for feature extraction.", Colors.BOLD_YELLOW, use_color)
+            notice = colorize("  [NOTICE] Severe out-of-phase mono cancellation; isolated channel was used for feature extraction.", Colors.BOLD_YELLOW, use_color)
             print(notice)
 
         if t.spectral_balance_db:
@@ -246,7 +254,7 @@ def print_mix_deltas(
         print(f"  True Peak:        Song B is {tp_col} (Delta: {d_tp_col})")
         if b.true_peak_dbtp > 0.0 and b.sample_peak_dbfs <= 0.0:
             print(colorize("  [WARNING] Inter-sample true-peak overshoot detected (> 0.0 dBTP). Risk of DAC/lossy clipping.", Colors.BOLD_YELLOW, use_color))
-        elif b.true_peak_dbtp > -1.0 and b.true_peak_dbtp <= 0.0:
+        elif -1.0 < b.true_peak_dbtp <= 0.0:
             print(colorize("  [NOTICE] True peak exceeds standard streaming ceiling (-1.0 dBTP target margin).", Colors.BOLD_CYAN, use_color))
 
         st_b = b.stereo
@@ -314,19 +322,18 @@ def print_snippet_report(
             loc_a = colorize(f"{fmt_time(m.a_start)}-{fmt_time(m.a_end)}", Colors.CYAN, use_color)
             loc_b = colorize(f"{fmt_time(m.b_start)}-{fmt_time(m.b_end)}", Colors.MAGENTA, use_color)
             dur = c_num(f"{m.duration_a:.1f} s", Colors.BOLD_YELLOW, use_color)
-
             comp_str = c_pct(m.composite_similarity * 100, use_color)
             harm_str = c_pct(m.harmonic_similarity * 100, use_color)
             timb_str = c_num(f"{m.timbral_similarity * 100:.1f}%", Colors.WHITE, use_color)
 
-            # Pad considering invisible ANSI escape codes
-            pad_a = 18 + (len(loc_a) - len(f"{fmt_time(m.a_start)}-{fmt_time(m.a_end)}"))
-            pad_b = 18 + (len(loc_b) - len(f"{fmt_time(m.b_start)}-{fmt_time(m.b_end)}"))
-            pad_dur = 10 + (len(dur) - len(f"{m.duration_a:.1f} s"))
-            pad_comp = 11 + (len(comp_str) - len(f"{m.composite_similarity * 100:.1f}%"))
-            pad_harm = 10 + (len(harm_str) - len(f"{m.harmonic_similarity * 100:.1f}%"))
-
-            print(f"{loc_a:<{pad_a}}{loc_b:<{pad_b}}{dur:<{pad_dur}}{comp_str:<{pad_comp}}{harm_str:<{pad_harm}}{timb_str}")
+            print(
+                f"{ansi_ljust(loc_a, 18)}"
+                f"{ansi_ljust(loc_b, 18)}"
+                f"{ansi_ljust(dur, 10)}"
+                f"{ansi_ljust(comp_str, 11)}"
+                f"{ansi_ljust(harm_str, 10)}"
+                f"{timb_str}"
+            )
 
     sec_a, sec_b, pct_a, pct_b, gaps_a, gaps_b = compute_verified_coverage(a.duration, b.duration, matches)
 
@@ -390,6 +397,45 @@ def print_snippet_report(
                 print(f"     {bullet} {t_range} {d_str}")
 
 
+def _render_html_track_card(label: str, t: TrackAnalysis, mode: str) -> str:
+    safe_name = html.escape(t.path.name)
+    safe_layout = html.escape(t.stereo.channel_layout_desc)
+    key_str = html.escape(_format_key_simple(t.key) if mode == "simple" else t.key)
+    lufs_val = _fmt_opt(t.lufs, "LUFS")
+    lra_val = _fmt_opt(t.lra, "LU")
+    st = t.stereo
+    ms_str = "Center only" if st.mid_side_ratio_db <= -90.0 else f"{st.mid_side_ratio_db:.1f} dB"
+
+    if mode == "simple":
+        return "\n".join([
+            "      <div class='card'>",
+            f"        <h3>{label}: {safe_name}</h3>",
+            f"        <p><strong>Length:</strong> {fmt_time(t.duration)} ({t.duration:.1f}s)<br>",
+            f"        <strong>Channels:</strong> {safe_layout}<br>",
+            f"        <strong>Tempo:</strong> {t.bpm:.1f} BPM | <strong>Key:</strong> {key_str}<br>",
+            f"        <strong>Loudness:</strong> {lufs_val} | <strong>Dynamic Range:</strong> {lra_val}<br>",
+            f"        <strong>Peak Level:</strong> {t.sample_peak_dbfs:.2f} dB (true peak: {t.true_peak_dbtp:.2f} dB)<br>",
+            f"        <strong>Punch:</strong> {t.crest_factor_db:.1f} dB crest<br>",
+            f"        <strong>Stereo Field:</strong> {st.global_correlation:+.2f} corr (worst: {st.min_window_correlation:+.2f}) | {st.pct_negative_windows:.1f}% out-of-phase<br>",
+            f"        <strong>Mono Drop:</strong> {st.mono_loss_db:.2f} dB | <strong>Side vs Center:</strong> {ms_str}</p>",
+            "      </div>",
+        ])
+
+    return "\n".join([
+        "      <div class='card'>",
+        f"        <h3>{label}: {safe_name}</h3>",
+        f"        <p><strong>Duration:</strong> {fmt_time(t.duration)} ({t.duration:.2f} s)<br>",
+        f"        <strong>Channel Format:</strong> {safe_layout}<br>",
+        f"        <strong>Estimated BPM:</strong> {t.bpm:.1f} | <strong>Estimated Key:</strong> {key_str}<br>",
+        f"        <strong>Loudness:</strong> {lufs_val} | <strong>LRA:</strong> {lra_val}<br>",
+        f"        <strong>Sample Peak:</strong> {t.sample_peak_dbfs:.2f} dBFS | <strong>True Peak:</strong> {t.true_peak_dbtp:.2f} dBTP<br>",
+        f"        <strong>Crest Factor:</strong> {t.crest_factor_db:.2f} dB<br>",
+        f"        <strong>Stereo Field:</strong> Global Corr {st.global_correlation:+.2f} (Min Window {st.min_window_correlation:+.2f}, Neg {st.pct_negative_windows:.1f}%)<br>",
+        f"        <strong>Mono Fold-Down:</strong> {st.mono_loss_db:.2f} dB | <strong>M/S Ratio:</strong> {ms_str}</p>",
+        "      </div>",
+    ])
+
+
 def generate_html_report(
     a: TrackAnalysis,
     b: TrackAnalysis,
@@ -400,9 +446,19 @@ def generate_html_report(
 ) -> None:
     """
     Generates an interactive HTML comparison report with native clickable
-    <details><summary> accordions to expand and collapse shared sections.
+    <details><summary> accordions to expand and collapse shared sections and mix deltas.
     """
     sec_a, sec_b, pct_a, pct_b, gaps_a, gaps_b = compute_verified_coverage(a.duration, b.duration, matches)
+    safe_a_name = html.escape(a.path.name)
+    safe_b_name = html.escape(b.path.name)
+
+    lufs_delta = f"{b.lufs - a.lufs:+.1f} LU" if (a.lufs is not None and b.lufs is not None) else "N/A"
+    lra_delta = f"{b.lra - a.lra:+.1f} LU" if (a.lra is not None and b.lra is not None) else "N/A"
+    crest_delta = f"{b.crest_factor_db - a.crest_factor_db:+.1f} dB"
+    sp_delta = f"{b.sample_peak_dbfs - a.sample_peak_dbfs:+.2f} dB"
+    tp_delta = f"{b.true_peak_dbtp - a.true_peak_dbtp:+.2f} dB"
+
+    mix_title = "Mix Comparison (Click to collapse/expand)" if mode == "simple" else "Mix and Mastering Audit (Click to collapse/expand)"
 
     html_lines = [
         "<!DOCTYPE html>",
@@ -410,13 +466,13 @@ def generate_html_report(
         "<head>",
         "  <meta charset='utf-8'>",
         "  <meta name='viewport' content='width=device-width, initial-scale=1.0'>",
-        f"  <title>audiodelta: {a.path.name} vs {b.path.name}</title>",
+        f"  <title>audiodelta: {safe_a_name} vs {safe_b_name}</title>",
         "  <style>",
         "    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }",
         "    .container { max-width: 960px; margin: 0 auto; }",
         "    h1, h2, h3 { color: #38bdf8; margin-top: 0; }",
         "    .card { background: #1e293b; border-radius: 8px; padding: 20px; margin-bottom: 20px; border: 1px solid #334155; }",
-        "    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }",
+        "    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }",
         "    details { background: #1e293b; border-radius: 8px; margin-bottom: 16px; border: 1px solid #334155; padding: 12px 16px; }",
         "    summary { font-weight: bold; cursor: pointer; color: #38bdf8; outline: none; user-select: none; font-size: 1.1em; }",
         "    summary:hover { color: #7dd3fc; }",
@@ -426,47 +482,64 @@ def generate_html_report(
         "    .badge { display: inline-block; padding: 3px 8px; border-radius: 4px; font-weight: bold; font-size: 0.85em; }",
         "    .badge-green { background: #065f46; color: #34d399; }",
         "    .badge-yellow { background: #854d0e; color: #fde047; }",
+        "    .badge-red { background: #7f1d1d; color: #fca5a5; }",
         "    ul { margin: 8px 0; padding-left: 20px; }",
         "    li { margin-bottom: 4px; }",
         "  </style>",
         "</head>",
         "<body>",
         "  <div class='container'>",
-        f"    <h1>audiodelta Analysis Report</h1>",
-        f"    <p style='color:#94a3b8'>Comparing <strong>{a.path.name}</strong> (Song A) vs <strong>{b.path.name}</strong> (Song B)</p>",
+        "    <h1>audiodelta Analysis Report</h1>",
+        f"    <p style='color:#94a3b8'>Comparing <strong>{safe_a_name}</strong> (Song A) vs <strong>{safe_b_name}</strong> (Song B) &bull; Mode: <strong>{html.escape(mode)}</strong></p>",
         "    <div class='grid'>",
-        "      <div class='card'>",
-        f"        <h3>Song A: {a.path.name}</h3>",
-        f"        <p><strong>Length:</strong> {fmt_time(a.duration)} ({a.duration:.1f}s)<br>",
-        f"        <strong>Channels:</strong> {a.stereo.channel_layout_desc}<br>",
-        f"        <strong>Tempo:</strong> {a.bpm:.1f} BPM | <strong>Key:</strong> {_format_key_simple(a.key)}<br>",
-        f"        <strong>Loudness:</strong> {a.lufs:.1f} LUFS | <strong>Range:</strong> {a.lra:.1f} LU<br>",
-        f"        <strong>Peak:</strong> {a.sample_peak_dbfs:.2f} dBFS | <strong>True Peak:</strong> {a.true_peak_dbtp:.2f} dBTP<br>",
-        f"        <strong>Punch:</strong> {a.crest_factor_db:.1f} dB crest</p>",
-        "      </div>",
-        "      <div class='card'>",
-        f"        <h3>Song B: {b.path.name}</h3>",
-        f"        <p><strong>Length:</strong> {fmt_time(b.duration)} ({b.duration:.1f}s)<br>",
-        f"        <strong>Channels:</strong> {b.stereo.channel_layout_desc}<br>",
-        f"        <strong>Tempo:</strong> {b.bpm:.1f} BPM | <strong>Key:</strong> {_format_key_simple(b.key)}<br>",
-        f"        <strong>Loudness:</strong> {b.lufs:.1f} LUFS | <strong>Range:</strong> {b.lra:.1f} LU<br>",
-        f"        <strong>Peak:</strong> {b.sample_peak_dbfs:.2f} dBFS | <strong>True Peak:</strong> {b.true_peak_dbtp:.2f} dBTP<br>",
-        f"        <strong>Punch:</strong> {b.crest_factor_db:.1f} dB crest</p>",
-        "      </div>",
+        _render_html_track_card("Song A", a, mode),
+        _render_html_track_card("Song B", b, mode),
         "    </div>",
+        "    <details open>",
+        f"      <summary>{mix_title}</summary>",
+        "      <table>",
+        "        <thead><tr><th>Metric</th><th>Song A</th><th>Song B</th><th>Delta (B vs A)</th></tr></thead>",
+        "        <tbody>",
+        f"          <tr><td>Loudness</td><td>{html.escape(_fmt_opt(a.lufs, 'LUFS'))}</td><td>{html.escape(_fmt_opt(b.lufs, 'LUFS'))}</td><td>{lufs_delta}</td></tr>",
+        f"          <tr><td>{'Dynamic Range' if mode == 'simple' else 'Loudness Range'}</td><td>{html.escape(_fmt_opt(a.lra, 'LU'))}</td><td>{html.escape(_fmt_opt(b.lra, 'LU'))}</td><td>{lra_delta}</td></tr>",
+        f"          <tr><td>{'Punch' if mode == 'simple' else 'Crest Factor'}</td><td>{a.crest_factor_db:.2f} dB</td><td>{b.crest_factor_db:.2f} dB</td><td>{crest_delta}</td></tr>",
+        f"          <tr><td>Sample Peak</td><td>{a.sample_peak_dbfs:.2f} dBFS</td><td>{b.sample_peak_dbfs:.2f} dBFS</td><td>{sp_delta}</td></tr>",
+        f"          <tr><td>True Peak</td><td>{a.true_peak_dbtp:.2f} dBTP</td><td>{b.true_peak_dbtp:.2f} dBTP</td><td>{tp_delta}</td></tr>",
+        "        </tbody>",
+        "      </table>",
+    ]
+
+    if mode == "precise":
+        if b.sample_peak_dbfs > 0.0:
+            html_lines.append("      <p><span class='badge badge-red'>ALERT</span> Decoded audio contains floating-point samples exceeding 0.0 dBFS.</p>")
+        elif b.true_peak_dbtp > 0.0:
+            html_lines.append("      <p><span class='badge badge-yellow'>WARNING</span> Inter-sample true-peak overshoot detected (&gt; 0.0 dBTP).</p>")
+        if b.stereo.pct_negative_windows > 5.0:
+            html_lines.append(f"      <p><span class='badge badge-yellow'>PHASE</span> {b.stereo.pct_negative_windows:.1f}% of active windows exhibit negative phase correlation.</p>")
+
+    if a.spectral_balance_db and b.spectral_balance_db:
+        html_lines.append("      <h4 style='color:#94a3b8;margin:14px 0 6px'>4-Band Spectral Balance Shift</h4><ul>")
+        for band_name in a.spectral_balance_db:
+            if band_name in b.spectral_balance_db:
+                delta_p = b.spectral_balance_db[band_name] - a.spectral_balance_db[band_name]
+                html_lines.append(f"        <li><strong>{html.escape(band_name)}:</strong> {delta_p:+.1f} dB</li>")
+        html_lines.append("      </ul>")
+
+    html_lines.extend([
+        "    </details>",
         "    <details open>",
         "      <summary>Arrangement Overview (Click to collapse/expand)</summary>",
         f"      <p style='margin-top:12px'><strong>Song A in Song B:</strong> {sec_a:.1f} s ({pct_a:.1f}% of Song A)<br>",
         f"      <strong>Song B in Song A:</strong> {sec_b:.1f} s ({pct_b:.1f}% of Song B)</p>",
-    ]
+    ])
 
-    if gaps_a:
+    if gaps_a and (not matches or pct_a < 99.0):
         html_lines.append("      <h4 style='color:#fde047;margin-bottom:6px'>Cut from Song A (missing in Song B):</h4><ul>")
         for s, e in gaps_a:
             html_lines.append(f"        <li>{fmt_time(s)} - {fmt_time(e)} ({e - s:.1f} s)</li>")
         html_lines.append("      </ul>")
 
-    if gaps_b:
+    if gaps_b and (not matches or pct_b < 99.0):
         html_lines.append("      <h4 style='color:#34d399;margin-bottom:6px'>New in Song B (added / extended):</h4><ul>")
         for s, e in gaps_b:
             html_lines.append(f"        <li>{fmt_time(s)} - {fmt_time(e)} ({e - s:.1f} s)</li>")
@@ -475,26 +548,30 @@ def generate_html_report(
     html_lines.append("    </details>")
 
     section_count = len(matches)
-    html_lines.append(f"    <details open>")
+    html_lines.append("    <details open>")
     html_lines.append(f"      <summary>Shared Sections ({section_count} detected &bull; Click to collapse/expand)</summary>")
 
     if not matches:
         html_lines.append("      <p style='margin-top:12px;color:#94a3b8'>No shared musical snippets detected above threshold.</p>")
     else:
+        col_len = "Length" if mode == "simple" else "Duration"
+        col_comp = "Match Score" if mode == "simple" else "Composite"
+        col_harm = "Melody Match" if mode == "simple" else "Harmonic"
+        col_timb = "Tone Match" if mode == "simple" else "Timbral"
         html_lines.append("      <table>")
-        html_lines.append("        <thead><tr><th>Song A</th><th>Song B</th><th>Length</th><th>Match Score</th><th>Melody Match</th><th>Tone Match</th></tr></thead>")
+        html_lines.append(f"        <thead><tr><th>Song A</th><th>Song B</th><th>{col_len}</th><th>{col_comp}</th><th>{col_harm}</th><th>{col_timb}</th></tr></thead>")
         html_lines.append("        <tbody>")
         for m in matches:
             comp_val = m.composite_similarity * 100
             badge_cls = "badge-green" if comp_val >= 90.0 else "badge-yellow"
-            html_lines.append(f"          <tr>")
+            html_lines.append("          <tr>")
             html_lines.append(f"            <td>{fmt_time(m.a_start)} - {fmt_time(m.a_end)}</td>")
             html_lines.append(f"            <td>{fmt_time(m.b_start)} - {fmt_time(m.b_end)}</td>")
             html_lines.append(f"            <td>{m.duration_a:.1f}s</td>")
             html_lines.append(f"            <td><span class='badge {badge_cls}'>{comp_val:.1f}%</span></td>")
             html_lines.append(f"            <td>{m.harmonic_similarity * 100:.1f}%</td>")
             html_lines.append(f"            <td>{m.timbral_similarity * 100:.1f}%</td>")
-            html_lines.append(f"          </tr>")
+            html_lines.append("          </tr>")
         html_lines.append("        </tbody>")
         html_lines.append("      </table>")
 
@@ -503,10 +580,11 @@ def generate_html_report(
     html_lines.append("</body>")
     html_lines.append("</html>")
 
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(html_lines), encoding="utf-8")
     if auto_open:
         try:
-            webbrowser.open(output_path.as_uri())
+            webbrowser.open(output_path.resolve().as_uri())
         except Exception:
             pass
 

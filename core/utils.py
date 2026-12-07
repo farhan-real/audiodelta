@@ -5,6 +5,7 @@ and OS-level C library stderr suppression.
 
 from contextlib import contextmanager
 import os
+import re
 import sys
 from typing import Generator, List, Optional, Tuple
 
@@ -24,6 +25,8 @@ else:
     _kernel32 = None
     _msvcrt = None
     _STD_ERROR_HANDLE = None
+
+_ANSI_ESCAPE_RE = re.compile(r"\033\[[0-9;]*m")
 
 
 class Colors:
@@ -45,6 +48,17 @@ class Colors:
     BOLD_MAGENTA = "\033[1;35m"
     BOLD_CYAN = "\033[1;36m"
     BOLD_WHITE = "\033[1;37m"
+
+
+def visible_len(text: str) -> int:
+    """Returns the printable length of a string excluding ANSI escape sequences."""
+    return len(_ANSI_ESCAPE_RE.sub("", text))
+
+
+def ansi_ljust(text: str, width: int) -> str:
+    """Left-justifies text to the specified visible width, ignoring ANSI escape codes."""
+    pad = max(0, width - visible_len(text))
+    return text + (" " * pad)
 
 
 def should_use_color(file=sys.stdout, force_color: Optional[bool] = None) -> bool:
@@ -128,7 +142,6 @@ def suppress_c_stderr() -> Generator[None, None, None]:
         except Exception:
             target_fd = 2
 
-    # Flush Python stderr buffer before redirecting OS descriptor
     if sys.stderr is not None:
         try:
             sys.stderr.flush()
@@ -144,7 +157,6 @@ def suppress_c_stderr() -> Generator[None, None, None]:
         saved_fd = os.dup(target_fd)
         null_fd = os.open(os.devnull, os.O_WRONLY)
 
-        # On Windows, save the active Win32 standard handle
         if os.name == "nt" and _kernel32 is not None and _msvcrt is not None:
             try:
                 old_win_handle = _kernel32.GetStdHandle(_STD_ERROR_HANDLE)
@@ -154,7 +166,6 @@ def suppress_c_stderr() -> Generator[None, None, None]:
         os.dup2(null_fd, target_fd)
         redirected = True
 
-        # On Windows, repoint the Win32 standard handle to the new devnull descriptor
         if os.name == "nt" and _kernel32 is not None and _msvcrt is not None and old_win_handle is not None:
             try:
                 devnull_win_handle = _msvcrt.get_osfhandle(target_fd)
@@ -178,7 +189,6 @@ def suppress_c_stderr() -> Generator[None, None, None]:
             old_win_handle = None
 
     finally:
-        # null_fd is no longer needed once dup2 has replaced target_fd (or if setup failed)
         if null_fd != -1:
             try:
                 os.close(null_fd)
@@ -186,7 +196,6 @@ def suppress_c_stderr() -> Generator[None, None, None]:
                 pass
             null_fd = -1
 
-        # If redirection failed, close saved_fd immediately so nothing leaks
         if not redirected and saved_fd != -1:
             try:
                 os.close(saved_fd)
@@ -197,7 +206,6 @@ def suppress_c_stderr() -> Generator[None, None, None]:
     try:
         yield
     finally:
-        # Step 3: Tear down and restore original state
         if sys.stderr is not None:
             try:
                 sys.stderr.flush()
@@ -241,6 +249,7 @@ class ProgressBar:
         self.length = length
         self.file = file
         self.is_tty = hasattr(file, "isatty") and file.isatty()
+        self._last_len = 0
 
     def update(self, current: int, suffix: str = "") -> None:
         """Draws or refreshes the progress bar."""
@@ -251,16 +260,19 @@ class ProgressBar:
         filled = int(round(self.length * fraction))
         bar = "#" * filled + "-" * (self.length - filled)
         pct = fraction * 100.0
-        line = f"\r{self.prefix} [{bar}] {pct:5.1f}% {suffix}"
-        self.file.write(line)
+        content = f"{self.prefix} [{bar}] {pct:5.1f}% {suffix}".rstrip()
+        pad = max(0, self._last_len - len(content))
+        self._last_len = len(content)
+        self.file.write(f"\r{content}{' ' * pad}")
         self.file.flush()
 
     def finish(self, message: str = "") -> None:
         """Clears the progress bar line or writes a completion message."""
         if not self.is_tty:
             return
-        padding = " " * (self.length + len(self.prefix) + 25)
-        self.file.write(f"\r{padding}\r")
+        clear_len = max(self._last_len, self.length + len(self.prefix) + 25)
+        self.file.write(f"\r{' ' * clear_len}\r")
+        self._last_len = 0
         if message:
             self.file.write(f"{message}\n")
         self.file.flush()

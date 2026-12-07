@@ -95,6 +95,13 @@ def extract_features(y_mono: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.nda
     Normalizes each feature group to unit Euclidean length independently before
     applying the calibrated 70/30 weighting.
     """
+    if y_mono.size == 0:
+        return (
+            np.empty((12, 0), dtype=np.float32),
+            np.empty((13, 0), dtype=np.float32),
+            np.empty((25, 0), dtype=np.float32)
+        )
+
     try:
         chroma = librosa.feature.chroma_cqt(
             y=y_mono,
@@ -128,16 +135,13 @@ def extract_features(y_mono: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.nda
     chroma = chroma[:, :n_frames]
     mfcc = mfcc[:, :n_frames]
 
-    # Normalize pure chroma per frame
     chroma_norm = chroma / np.maximum(np.linalg.norm(chroma, axis=0, keepdims=True), EPS)
 
-    # CMVN on MFCC across time to ensure timbre comparisons remain invariant to EQ changes
     mfcc_mean = np.mean(mfcc, axis=1, keepdims=True)
     mfcc_std = np.std(mfcc, axis=1, keepdims=True)
     mfcc_cmvn = (mfcc - mfcc_mean) / np.maximum(mfcc_std, EPS)
     mfcc_norm = mfcc_cmvn / np.maximum(np.linalg.norm(mfcc_cmvn, axis=0, keepdims=True), EPS)
 
-    # Combine with calibrated 70/30 energy weighting
     combined = np.vstack([chroma_norm * 0.70, mfcc_norm * 0.30])
     combined /= np.maximum(np.linalg.norm(combined, axis=0, keepdims=True), EPS)
 
@@ -150,6 +154,8 @@ def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
     """
     if not path.exists():
         raise FileNotFoundError(f"File not found: {path}")
+    if not path.is_file():
+        raise ValueError(f"Path is not a file: {path}")
 
     track_name = path.name
 
@@ -171,7 +177,7 @@ def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
     stereo_audit, y_analysis_mono = evaluate_stereo_field(y_raw, sr)
 
     notify_step(3, "Calculating ITU-R BS.1770-4 polyphase true peak...")
-    bar = ProgressBar(total=1, prefix=f"        Filtering", length=24) if show_progress else None
+    bar = ProgressBar(total=1, prefix="        Filtering", length=24) if show_progress else None
 
     def peak_cb(current_chunk: int, total_chunks: int) -> None:
         if bar is not None:
@@ -190,7 +196,10 @@ def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
     true_peak_dbtp = 20 * math.log10(max(true_peak_lin, EPS))
 
     rms_linear = float(np.sqrt(np.mean(y_raw.astype(np.float64) ** 2)))
-    crest_factor = 20 * math.log10(max(true_peak_lin / max(rms_linear, EPS), EPS))
+    if true_peak_lin <= EPS or rms_linear <= EPS:
+        crest_factor = 0.0
+    else:
+        crest_factor = 20 * math.log10(max(true_peak_lin / rms_linear, EPS))
 
     notify_step(4, "Measuring integrated LUFS and loudness range...")
     if y_raw.ndim == 2:
@@ -201,8 +210,8 @@ def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
 
     lufs = None
     lra = None
+    meter = pyln.Meter(sr)
     try:
-        meter = pyln.Meter(sr)
         val = float(meter.integrated_loudness(audio_for_ln))
         if math.isfinite(val):
             lufs = val
@@ -210,7 +219,6 @@ def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
         pass
 
     try:
-        meter = pyln.Meter(sr)
         val = float(meter.loudness_range(audio_for_ln))
         if math.isfinite(val):
             lra = val

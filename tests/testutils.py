@@ -10,6 +10,7 @@ import pytest
 from core.utils import (
     Colors,
     ProgressBar,
+    ansi_ljust,
     c_corr,
     c_delta,
     c_num,
@@ -20,6 +21,7 @@ from core.utils import (
     should_use_color,
     subtract_intervals,
     suppress_c_stderr,
+    visible_len,
 )
 
 
@@ -118,16 +120,28 @@ def test_progress_bar_tty():
 
     stream = MockTTYStream()
     pb = ProgressBar(total=10, prefix="Processing", length=10, file=stream)
-    pb.update(5, suffix="working")
+    pb.update(5, suffix="working with a long descriptive suffix")
     val = stream.getvalue()
     assert "\rProcessing [" in val
     assert "50.0%" in val
-    assert "working" in val
+    assert "working with a long descriptive suffix" in val
 
     pb.update(10)
     pb.finish(message="Done")
     final_val = stream.getvalue()
     assert "Done\n" in final_val
+    assert pb._last_len == 0
+
+
+def test_visible_len_and_ansi_ljust():
+    plain = "-14.0 LUFS"
+    colored = f"{Colors.BOLD_YELLOW}-14.0{Colors.RESET} {Colors.DIM}LUFS{Colors.RESET}"
+    assert visible_len(colored) == len(plain) == 10
+    padded_colored = ansi_ljust(colored, 18)
+    padded_plain = ansi_ljust(plain, 18)
+    assert visible_len(padded_colored) == 18
+    assert visible_len(padded_plain) == 18
+    assert padded_colored.endswith(" " * 8)
 
 
 def test_colorize_enabled_and_disabled():
@@ -187,8 +201,6 @@ def test_suppress_c_stderr():
 
 
 def test_suppress_c_stderr_with_none_or_custom_stderr(monkeypatch):
-    # Tests that when sys.stderr is None or a custom stream lacking a fileno,
-    # suppress_c_stderr safely falls back to descriptor 2 without crashing
     monkeypatch.setattr(sys, "stderr", None)
     with suppress_c_stderr():
         try:
