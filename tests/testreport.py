@@ -203,6 +203,26 @@ def test_generate_html_report_clickable_details():
         assert "<summary>Shared Sections (1 detected &bull; Click to collapse/expand)</summary>" in content
         assert "Song A in Song B:" in content
         assert "94.0%" in content
+        assert "timeline-track" in content
+        assert "spectral-track" in content
+        assert "toggleTheme()" in content
+        assert "m3-btn-group" in content
+        assert "m3-seg-list" in content
+        assert "m3-wavy-linear" in content
+        assert "m3-wavy-ring" in content
+        assert "setSeed(" in content
+        assert "m3-nav-rail" in content
+        assert "m3-analytics-grid" in content
+        assert "hero-highlights" in content
+        assert "m3-hero-bento" in content
+        assert "m3-kpi-grid" in content
+        assert "m3-lufs-meter" in content
+        assert "m3-mobile-dock" in content
+        assert "m3Snackbar" in content
+        assert "timelineInspector" in content
+        assert "filterSnippets(" in content
+        assert "sortSnippets(" in content
+        assert "data-label='Metric'" in content
 
 
 def test_generate_html_report_handles_none_loudness_and_escapes_html():
@@ -226,3 +246,4 @@ def test_generate_html_report_handles_none_loudness_and_escapes_html():
         assert "N/A" in content
         assert "<summary>Mix and Mastering Audit (Click to collapse/expand)</summary>" in content
         assert "WARNING" in content
+        assert "m3-clover-bg" in content
