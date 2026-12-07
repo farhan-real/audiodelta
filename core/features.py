@@ -5,7 +5,7 @@ Key estimation, 4-band spectral balance, MFCC/chroma extraction, and track analy
 import math
 from pathlib import Path
 import sys
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 import warnings
 import librosa
 import numpy as np
@@ -24,6 +24,116 @@ from core.models import TrackAnalysis
 from core.peak import compute_peak_and_true_peak
 from core.stereo import evaluate_stereo_field
 from core.utils import ProgressBar, suppress_c_stderr
+
+
+def _bs1770_k_weighting_filters(sr: int) -> Tuple[Tuple[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]]:
+    """
+    Computes ITU-R BS.1770-4 bilinear-transformed K-weighting biquad coefficients
+    for any sample rate: (high_shelf_(b, a), high_pass_(b, a)).
+    """
+    # Stage 1: High-shelf filter
+    f0_hs = 1681.974450955533
+    g_hs = 3.999843853973347
+    q_hs = 0.7071752369554196
+    vh = 10.0 ** (g_hs / 20.0)
+    vb = vh ** 0.4996667741545416
+    k_hs = math.tan(math.pi * f0_hs / sr)
+    a0_hs = 1.0 + k_hs / q_hs + k_hs * k_hs
+    b_hs = np.array([
+        (vh + vb * k_hs / q_hs + k_hs * k_hs) / a0_hs,
+        2.0 * (k_hs * k_hs - vh) / a0_hs,
+        (vh - vb * k_hs / q_hs + k_hs * k_hs) / a0_hs,
+    ], dtype=np.float64)
+    a_hs = np.array([
+        1.0,
+        2.0 * (k_hs * k_hs - 1.0) / a0_hs,
+        (1.0 - k_hs / q_hs + k_hs * k_hs) / a0_hs,
+    ], dtype=np.float64)
+
+    # Stage 2: High-pass filter
+    f0_hp = 38.13547087602444
+    q_hp = 0.5003270373238773
+    k_hp = math.tan(math.pi * f0_hp / sr)
+    a0_hp = 1.0 + k_hp / q_hp + k_hp * k_hp
+    b_hp = np.array([1.0 / a0_hp, -2.0 / a0_hp, 1.0 / a0_hp], dtype=np.float64)
+    a_hp = np.array([
+        1.0,
+        2.0 * (k_hp * k_hp - 1.0) / a0_hp,
+        (1.0 - k_hp / q_hp + k_hp * k_hp) / a0_hp,
+    ], dtype=np.float64)
+
+    return (b_hs, a_hs), (b_hp, a_hp)
+
+
+def compute_lra(audio_for_ln: np.ndarray, sr: int, meter: Optional[pyln.Meter] = None) -> Optional[float]:
+    """
+    Computes Loudness Range (LRA in LU) per EBU Tech 3342.
+    Uses meter.loudness_range() when provided by pyloudnorm (>= 0.2.0), and falls back
+    to K-weighted 3.0 s sliding short-term blocks with -70 LUFS / -20 LU gating otherwise.
+    """
+    if meter is not None and hasattr(meter, "loudness_range"):
+        try:
+            val = float(meter.loudness_range(audio_for_ln))
+            return val if math.isfinite(val) else None
+        except Exception:
+            return None
+
+    data = np.asarray(audio_for_ln, dtype=np.float64)
+    if data.ndim == 1:
+        data = data[:, np.newaxis]
+    n_samples, n_channels = data.shape
+    if n_samples < int(sr * 3.0) or n_channels == 0:
+        return None
+
+    filtered = data.copy()
+    filters = getattr(meter, "_filters", None) if meter is not None else None
+    if isinstance(filters, dict) and filters:
+        for ch in range(n_channels):
+            sig = filtered[:, ch]
+            for flt in filters.values():
+                if hasattr(flt, "apply_filter"):
+                    sig = flt.apply_filter(sig)
+                elif hasattr(flt, "b") and hasattr(flt, "a"):
+                    sig = scipy.signal.lfilter(flt.b, flt.a, sig)
+            filtered[:, ch] = sig
+    else:
+        (b_hs, a_hs), (b_hp, a_hp) = _bs1770_k_weighting_filters(sr)
+        for ch in range(n_channels):
+            sig = scipy.signal.lfilter(b_hs, a_hs, filtered[:, ch])
+            filtered[:, ch] = scipy.signal.lfilter(b_hp, a_hp, sig)
+
+    ch_weights = np.array([1.0, 1.0, 1.0, 1.41, 1.41][:n_channels], dtype=np.float64)
+    weighted_sq = (filtered ** 2) @ ch_weights
+
+    # 3.0 s window stepped every 0.1 s (30 sub-blocks of 0.1 s)
+    sub_len = max(1, int(round(0.1 * sr)))
+    n_subs = len(weighted_sq) // sub_len
+    if n_subs < 30:
+        return None
+
+    sub_means = np.mean(weighted_sq[: n_subs * sub_len].reshape(n_subs, sub_len), axis=1)
+    kernel = np.ones(30, dtype=np.float64) / 30.0
+    block_powers = np.convolve(sub_means, kernel, mode="valid")
+
+    valid_mask = block_powers > 0.0
+    if not np.any(valid_mask):
+        return None
+    block_powers = block_powers[valid_mask]
+    block_lufs = -0.691 + 10.0 * np.log10(block_powers)
+
+    abs_mask = block_lufs >= -70.0
+    if not np.any(abs_mask):
+        return None
+    abs_powers = block_powers[abs_mask]
+    abs_mean_lufs = -0.691 + 10.0 * np.log10(float(np.mean(abs_powers)))
+
+    rel_mask = block_lufs[abs_mask] >= (abs_mean_lufs - 20.0)
+    rel_lufs = block_lufs[abs_mask][rel_mask]
+    if rel_lufs.size < 2:
+        return None
+
+    lra = float(np.percentile(rel_lufs, 95) - np.percentile(rel_lufs, 10))
+    return lra if math.isfinite(lra) else None
 
 
 def estimate_key(chroma: np.ndarray) -> str:
@@ -209,7 +319,6 @@ def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
         audio_for_ln = np.ascontiguousarray(y_analysis_mono, dtype=np.float64)
 
     lufs = None
-    lra = None
     meter = pyln.Meter(sr)
     try:
         val = float(meter.integrated_loudness(audio_for_ln))
@@ -218,12 +327,7 @@ def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
     except Exception:
         pass
 
-    try:
-        val = float(meter.loudness_range(audio_for_ln))
-        if math.isfinite(val):
-            lra = val
-    except Exception:
-        pass
+    lra = compute_lra(audio_for_ln, sr, meter=meter)
 
     notify_step(5, "Resampling and extracting harmonic/timbral features...")
     if sr == ANALYSIS_SR:

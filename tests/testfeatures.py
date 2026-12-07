@@ -11,6 +11,7 @@ import soundfile as sf
 from core.constants import MAJOR_PROFILE, MINOR_PROFILE
 from core.features import (
     analyze_track,
+    compute_lra,
     compute_spectral_balance,
     estimate_key,
     extract_features,
@@ -54,6 +55,28 @@ def test_compute_spectral_balance_low_vs_high():
     air_sig = np.sin(2 * np.pi * 10000 * t)
     air_bal = compute_spectral_balance(air_sig, sr)
     assert air_bal["Air (5-20 kHz)"] > air_bal["Sub/Bass (20-250 Hz)"]
+
+
+def test_compute_lra_fallback_constant_and_dynamic():
+    sr = 22050
+    # 8s constant tone -> near 0 LU
+    t8 = np.linspace(0, 8.0, sr * 8, endpoint=False)
+    const_sig = 0.3 * np.sin(2 * np.pi * 440 * t8)
+    lra_const = compute_lra(np.vstack([const_sig, const_sig]).T, sr, meter=None)
+    assert lra_const is not None
+    assert lra_const < 0.5
+
+    # 4s quiet (0.05) + 4s loud (0.40) -> ~18 dB dynamic shift
+    t4 = np.linspace(0, 4.0, sr * 4, endpoint=False)
+    quiet = 0.05 * np.sin(2 * np.pi * 440 * t4)
+    loud = 0.40 * np.sin(2 * np.pi * 440 * t4)
+    dyn = np.concatenate([quiet, loud])
+    lra_dyn = compute_lra(np.vstack([dyn, dyn]).T, sr, meter=None)
+    assert lra_dyn is not None
+    assert 12.0 <= lra_dyn <= 19.0
+
+    # Short signal < 3s returns None
+    assert compute_lra(const_sig[:sr], sr, meter=None) is None
 
 
 def test_extract_features_empty():
