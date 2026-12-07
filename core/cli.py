@@ -3,6 +3,7 @@ Command line interface argument parsing and execution flow for audiodelta.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 from typing import List, Optional
@@ -56,8 +57,11 @@ def run(argv: Optional[List[str]] = None) -> int:
         if show_progress:
             print(f"audiodelta analyzing tracks [{args.mode} mode]...")
 
-        track_a = analyze_track(args.song_a, show_progress=show_progress)
-        track_b = analyze_track(args.song_b, show_progress=show_progress)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_a = pool.submit(analyze_track, args.song_a, show_progress, False)
+            fut_b = pool.submit(analyze_track, args.song_b, show_progress, False)
+            track_a = fut_a.result()
+            track_b = fut_b.result()
 
         snippets = find_snippets(
             track_a,

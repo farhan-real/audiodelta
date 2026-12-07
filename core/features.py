@@ -2,15 +2,22 @@
 Key estimation, 4-band spectral balance, MFCC/chroma extraction, and track analysis pipeline.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 from pathlib import Path
 import sys
+import threading
 from typing import Dict, Optional, Tuple
 import warnings
 import librosa
 import numpy as np
 import pyloudnorm as pyln
 import scipy.signal
+import soundfile as sf
+
+_STDOUT_LOCK = threading.Lock()
+_WARN_LOCK = threading.Lock()
+_CQT_FMIN = float(librosa.note_to_hz("C1"))
 
 from core.constants import (
     ANALYSIS_SR,
@@ -85,25 +92,41 @@ def compute_lra(audio_for_ln: np.ndarray, sr: int, meter: Optional[pyln.Meter] =
     if n_samples < int(sr * 3.0) or n_channels == 0:
         return None
 
-    filtered = data.copy()
     filters = getattr(meter, "_filters", None) if meter is not None else None
     if isinstance(filters, dict) and filters:
-        for ch in range(n_channels):
-            sig = filtered[:, ch]
+        sos_rows = []
+        can_use_sos = True
+        for flt in filters.values():
+            if hasattr(flt, "b") and hasattr(flt, "a") and len(flt.b) == 3 and len(flt.a) == 3:
+                a0 = float(flt.a[0])
+                sos_rows.append([
+                    flt.b[0] / a0, flt.b[1] / a0, flt.b[2] / a0,
+                    1.0, flt.a[1] / a0, flt.a[2] / a0,
+                ])
+            else:
+                can_use_sos = False
+                break
+        if can_use_sos and sos_rows:
+            filtered = scipy.signal.sosfilt(np.asarray(sos_rows, dtype=np.float64), data, axis=0)
+        else:
+            filtered = data.copy()
             for flt in filters.values():
-                if hasattr(flt, "apply_filter"):
-                    sig = flt.apply_filter(sig)
-                elif hasattr(flt, "b") and hasattr(flt, "a"):
-                    sig = scipy.signal.lfilter(flt.b, flt.a, sig)
-            filtered[:, ch] = sig
+                if hasattr(flt, "b") and hasattr(flt, "a"):
+                    filtered = scipy.signal.lfilter(flt.b, flt.a, filtered, axis=0)
+                elif hasattr(flt, "apply_filter"):
+                    for ch in range(n_channels):
+                        filtered[:, ch] = flt.apply_filter(filtered[:, ch])
     else:
         (b_hs, a_hs), (b_hp, a_hp) = _bs1770_k_weighting_filters(sr)
-        for ch in range(n_channels):
-            sig = scipy.signal.lfilter(b_hs, a_hs, filtered[:, ch])
-            filtered[:, ch] = scipy.signal.lfilter(b_hp, a_hp, sig)
+        sos = np.array([
+            [b_hs[0], b_hs[1], b_hs[2], 1.0, a_hs[1], a_hs[2]],
+            [b_hp[0], b_hp[1], b_hp[2], 1.0, a_hp[1], a_hp[2]],
+        ], dtype=np.float64)
+        filtered = scipy.signal.sosfilt(sos, data, axis=0)
 
     ch_weights = np.array([1.0, 1.0, 1.0, 1.41, 1.41][:n_channels], dtype=np.float64)
-    weighted_sq = (filtered ** 2) @ ch_weights
+    np.square(filtered, out=filtered)
+    weighted_sq = filtered @ ch_weights
 
     # 3.0 s window stepped every 0.1 s (30 sub-blocks of 0.1 s)
     sub_len = max(1, int(round(0.1 * sr)))
@@ -168,20 +191,17 @@ def compute_spectral_balance(y_raw: np.ndarray, sr: int) -> Dict[str, float]:
     if nperseg < 64:
         return {}
 
-    psd_list = []
     channels_to_read = min(n_channels, 2)
-    for ch in range(channels_to_read):
-        sig = y_raw[ch] if y_raw.ndim == 2 else y_raw
-        freqs, psd = scipy.signal.welch(
-            sig.astype(np.float64),
-            fs=sr,
-            window="hann",
-            nperseg=nperseg,
-            scaling="density"
-        )
-        psd_list.append(psd)
-
-    psd_avg = np.mean(psd_list, axis=0)
+    sig_in = y_raw[:channels_to_read] if y_raw.ndim == 2 else y_raw
+    freqs, psd = scipy.signal.welch(
+        sig_in.astype(np.float64, copy=False),
+        fs=sr,
+        window="hann",
+        nperseg=nperseg,
+        scaling="density",
+        axis=-1
+    )
+    psd_avg = np.mean(psd, axis=0) if psd.ndim == 2 else psd
 
     bands = {
         "Sub/Bass (20-250 Hz)": (20.0, 250.0),
@@ -192,8 +212,9 @@ def compute_spectral_balance(y_raw: np.ndarray, sr: int) -> Dict[str, float]:
 
     powers = {}
     for name, (low, high) in bands.items():
-        idx = np.where((freqs >= low) & (freqs < high))[0]
-        powers[name] = float(np.sum(psd_avg[idx])) if len(idx) > 0 else EPS
+        s_idx = int(np.searchsorted(freqs, low, side="left"))
+        e_idx = int(np.searchsorted(freqs, high, side="left"))
+        powers[name] = float(np.sum(psd_avg[s_idx:e_idx])) if e_idx > s_idx else EPS
 
     total = sum(powers.values()) + EPS
     return {k: 10 * math.log10(max(v, EPS) / total) for k, v in powers.items()}
@@ -212,27 +233,39 @@ def extract_features(y_mono: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.nda
             np.empty((25, 0), dtype=np.float32)
         )
 
-    try:
-        chroma = librosa.feature.chroma_cqt(
-            y=y_mono,
-            sr=ANALYSIS_SR,
-            hop_length=HOP_LENGTH,
-            fmin=librosa.note_to_hz("C1"),
-            n_octaves=7
-        )
-    except Exception:
-        chroma = librosa.feature.chroma_stft(
-            y=y_mono,
-            sr=ANALYSIS_SR,
-            hop_length=HOP_LENGTH
-        )
+    def _compute_chroma() -> np.ndarray:
+        try:
+            return librosa.feature.chroma_cqt(
+                y=y_mono,
+                sr=ANALYSIS_SR,
+                hop_length=HOP_LENGTH,
+                fmin=_CQT_FMIN,
+                n_octaves=7
+            )
+        except Exception:
+            return librosa.feature.chroma_stft(
+                y=y_mono,
+                sr=ANALYSIS_SR,
+                hop_length=HOP_LENGTH
+            )
 
-    mfcc = librosa.feature.mfcc(
-        y=y_mono,
-        sr=ANALYSIS_SR,
-        n_mfcc=14,
-        hop_length=HOP_LENGTH
-    )[1:]
+    def _compute_mfcc() -> np.ndarray:
+        return librosa.feature.mfcc(
+            y=y_mono,
+            sr=ANALYSIS_SR,
+            n_mfcc=14,
+            hop_length=HOP_LENGTH
+        )[1:]
+
+    if y_mono.size >= ANALYSIS_SR:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_chroma = pool.submit(_compute_chroma)
+            f_mfcc = pool.submit(_compute_mfcc)
+            chroma = f_chroma.result()
+            mfcc = f_mfcc.result()
+    else:
+        chroma = _compute_chroma()
+        mfcc = _compute_mfcc()
 
     n_frames = min(chroma.shape[1], mfcc.shape[1])
     if n_frames == 0:
@@ -258,9 +291,38 @@ def extract_features(y_mono: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.nda
     return chroma_norm.astype(np.float32), mfcc_norm.astype(np.float32), combined.astype(np.float32)
 
 
-def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
+def _load_audio(path: Path) -> Tuple[np.ndarray, int]:
+    try:
+        with suppress_c_stderr():
+            y_sf, sr = sf.read(str(path), dtype="float32", always_2d=False)
+        return (y_sf.T if y_sf.ndim == 2 else y_sf), int(sr)
+    except Exception:
+        with suppress_c_stderr(), _WARN_LOCK, warnings.catch_warnings():
+            warnings.filterwarnings("ignore")
+            y_raw, sr = librosa.load(str(path), sr=None, mono=False)
+        return y_raw, int(sr)
+
+
+def _compute_rms_linear(y_raw: np.ndarray) -> float:
+    n_total = y_raw.size
+    if n_total == 0:
+        return 0.0
+    flat = y_raw.ravel()
+    sum_sq = 0.0
+    for i in range(0, n_total, 262144):
+        blk = flat[i : i + 262144].astype(np.float64, copy=False)
+        sum_sq += float(np.dot(blk, blk))
+    return math.sqrt(sum_sq / n_total)
+
+
+def analyze_track(
+    path: Path,
+    show_progress: bool = True,
+    _show_peak_bar: bool = True
+) -> TrackAnalysis:
     """
-    Analyzes a complete audio track given its file system path with real-time progress updates.
+    Analyzes a complete audio track given its file system path with parallel DSP
+    execution and real-time progress updates.
     """
     if not path.exists():
         raise FileNotFoundError(f"File not found: {path}")
@@ -271,13 +333,12 @@ def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
 
     def notify_step(step_num: int, message: str) -> None:
         if show_progress:
-            sys.stdout.write(f"  [{step_num}/6] {track_name}: {message}\n")
-            sys.stdout.flush()
+            with _STDOUT_LOCK:
+                sys.stdout.write(f"  [{step_num}/6] {track_name}: {message}\n")
+                sys.stdout.flush()
 
     notify_step(1, "Loading and decoding audio stream...")
-    with suppress_c_stderr(), warnings.catch_warnings():
-        warnings.filterwarnings("ignore")
-        y_raw, sr = librosa.load(str(path), sr=None, mono=False)
+    y_raw, sr = _load_audio(path)
     if y_raw.size == 0:
         raise ValueError(f"Empty audio file: {path}")
 
@@ -286,72 +347,106 @@ def analyze_track(path: Path, show_progress: bool = True) -> TrackAnalysis:
     notify_step(2, "Auditing stereo correlation and phase stability...")
     stereo_audit, y_analysis_mono = evaluate_stereo_field(y_raw, sr)
 
-    notify_step(3, "Calculating ITU-R BS.1770-4 polyphase true peak...")
-    bar = ProgressBar(total=1, prefix="        Filtering", length=24) if show_progress else None
+    bar = ProgressBar(total=1, prefix="        Filtering", length=24) if (show_progress and _show_peak_bar) else None
 
     def peak_cb(current_chunk: int, total_chunks: int) -> None:
         if bar is not None:
             bar.total = total_chunks
             bar.update(current_chunk, f"({current_chunk}/{total_chunks} chunks)")
 
-    sample_peak_lin, true_peak_lin = compute_peak_and_true_peak(
-        y_raw,
-        sr,
-        progress_callback=peak_cb
-    )
-    if bar is not None:
-        bar.finish()
+    def _run_peak_and_rms() -> Tuple[float, float, float]:
+        sp_lin, tp_lin = compute_peak_and_true_peak(
+            y_raw,
+            sr,
+            progress_callback=peak_cb if bar is not None else None
+        )
+        return sp_lin, tp_lin, _compute_rms_linear(y_raw)
+
+    def _run_loudness() -> Tuple[Optional[float], Optional[float]]:
+        if y_raw.ndim == 2:
+            channels_to_use = min(y_raw.shape[0], 5)
+            audio_for_ln = np.ascontiguousarray(y_raw[:channels_to_use].T, dtype=np.float64)
+        else:
+            audio_for_ln = np.ascontiguousarray(y_analysis_mono, dtype=np.float64)
+
+        meter = pyln.Meter(sr)
+
+        def _calc_lufs() -> Optional[float]:
+            try:
+                val = float(meter.integrated_loudness(audio_for_ln))
+                return val if math.isfinite(val) else None
+            except Exception:
+                return None
+
+        if audio_for_ln.shape[0] >= sr * 3:
+            with ThreadPoolExecutor(max_workers=2) as l_pool:
+                f_lufs = l_pool.submit(_calc_lufs)
+                f_lra = l_pool.submit(compute_lra, audio_for_ln, sr, meter)
+                return f_lufs.result(), f_lra.result()
+        return _calc_lufs(), compute_lra(audio_for_ln, sr, meter=meter)
+
+    def _run_features() -> Tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+        mono_c = np.ascontiguousarray(y_analysis_mono, dtype=np.float32)
+        y_resamp = mono_c if sr == ANALYSIS_SR else librosa.resample(mono_c, orig_sr=sr, target_sr=ANALYSIS_SR)
+
+        def _calc_bpm() -> float:
+            try:
+                tempo, _ = librosa.beat.beat_track(y=y_resamp, sr=ANALYSIS_SR)
+                val = float(np.asarray(tempo).reshape(-1)[0]) if np.size(tempo) else 0.0
+                return val if math.isfinite(val) else 0.0
+            except Exception:
+                return 0.0
+
+        if y_resamp.size >= ANALYSIS_SR:
+            with ThreadPoolExecutor(max_workers=2) as f_pool:
+                f_bpm = f_pool.submit(_calc_bpm)
+                f_ext = f_pool.submit(extract_features, y_resamp)
+                est_bpm = f_bpm.result()
+                ch_feat, tm_feat, cb_feat = f_ext.result()
+        else:
+            est_bpm = _calc_bpm()
+            ch_feat, tm_feat, cb_feat = extract_features(y_resamp)
+        return est_bpm, ch_feat, tm_feat, cb_feat
+
+    notify_step(3, "Calculating ITU-R BS.1770-4 polyphase true peak...")
+    if y_raw.shape[-1] >= 16384:
+        with ThreadPoolExecutor(max_workers=4) as stage_pool:
+            peak_fut = stage_pool.submit(_run_peak_and_rms)
+            loud_fut = stage_pool.submit(_run_loudness)
+            feat_fut = stage_pool.submit(_run_features)
+            spec_fut = stage_pool.submit(compute_spectral_balance, y_raw, sr)
+
+            sample_peak_lin, true_peak_lin, rms_linear = peak_fut.result()
+            if bar is not None:
+                bar.finish()
+
+            notify_step(4, "Measuring integrated LUFS and loudness range...")
+            lufs, lra = loud_fut.result()
+
+            notify_step(5, "Resampling and extracting harmonic/timbral features...")
+            bpm, chroma_features, timbral_features, combined_features = feat_fut.result()
+
+            notify_step(6, "Evaluating musical key and 4-band spectral distribution...")
+            key_est = estimate_key(chroma_features)
+            spectral_balance = spec_fut.result()
+    else:
+        sample_peak_lin, true_peak_lin, rms_linear = _run_peak_and_rms()
+        if bar is not None:
+            bar.finish()
+        notify_step(4, "Measuring integrated LUFS and loudness range...")
+        lufs, lra = _run_loudness()
+        notify_step(5, "Resampling and extracting harmonic/timbral features...")
+        bpm, chroma_features, timbral_features, combined_features = _run_features()
+        notify_step(6, "Evaluating musical key and 4-band spectral distribution...")
+        key_est = estimate_key(chroma_features)
+        spectral_balance = compute_spectral_balance(y_raw, sr)
 
     sample_peak_dbfs = 20 * math.log10(max(sample_peak_lin, EPS))
     true_peak_dbtp = 20 * math.log10(max(true_peak_lin, EPS))
-
-    rms_linear = float(np.sqrt(np.mean(y_raw.astype(np.float64) ** 2)))
     if true_peak_lin <= EPS or rms_linear <= EPS:
         crest_factor = 0.0
     else:
         crest_factor = 20 * math.log10(max(true_peak_lin / rms_linear, EPS))
-
-    notify_step(4, "Measuring integrated LUFS and loudness range...")
-    if y_raw.ndim == 2:
-        channels_to_use = min(y_raw.shape[0], 5)
-        audio_for_ln = np.ascontiguousarray(y_raw[:channels_to_use].T, dtype=np.float64)
-    else:
-        audio_for_ln = np.ascontiguousarray(y_analysis_mono, dtype=np.float64)
-
-    lufs = None
-    meter = pyln.Meter(sr)
-    try:
-        val = float(meter.integrated_loudness(audio_for_ln))
-        if math.isfinite(val):
-            lufs = val
-    except Exception:
-        pass
-
-    lra = compute_lra(audio_for_ln, sr, meter=meter)
-
-    notify_step(5, "Resampling and extracting harmonic/timbral features...")
-    if sr == ANALYSIS_SR:
-        y_resamp = np.ascontiguousarray(y_analysis_mono, dtype=np.float32)
-    else:
-        y_resamp = librosa.resample(
-            np.ascontiguousarray(y_analysis_mono, dtype=np.float32),
-            orig_sr=sr,
-            target_sr=ANALYSIS_SR
-        )
-
-    try:
-        tempo, _ = librosa.beat.beat_track(y=y_resamp, sr=ANALYSIS_SR)
-        bpm = float(np.asarray(tempo).reshape(-1)[0]) if np.size(tempo) else 0.0
-        if not math.isfinite(bpm):
-            bpm = 0.0
-    except Exception:
-        bpm = 0.0
-
-    chroma_features, timbral_features, combined_features = extract_features(y_resamp)
-
-    notify_step(6, "Evaluating musical key and 4-band spectral distribution...")
-    key_est = estimate_key(chroma_features)
-    spectral_balance = compute_spectral_balance(y_raw, sr)
 
     return TrackAnalysis(
         path=path,

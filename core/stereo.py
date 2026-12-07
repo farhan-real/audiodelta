@@ -36,16 +36,16 @@ def _compute_block_correlations(
         lb = l_blocks[start : start + block_batch]
         rb = r_blocks[start : start + block_batch]
 
-        p_l = np.sum(lb * lb, axis=1)
-        p_r = np.sum(rb * rb, axis=1)
+        p_l = np.einsum("ij,ij->i", lb, lb)
+        p_r = np.einsum("ij,ij->i", rb, rb)
         active = ((p_l / win_size) > 1e-6) & ((p_r / win_size) > 1e-6)
 
         if np.any(active):
-            cross = np.sum(lb[active] * rb[active], axis=1)
+            cross = np.einsum("ij,ij->i", lb[active], rb[active])
             denom = np.sqrt(p_l[active] * p_r[active]) + EPS
             corrs = np.clip(cross / denom, -1.0, 1.0)
             min_corr = min(min_corr, float(np.min(corrs)))
-            neg_count += int(np.sum(corrs < 0.0))
+            neg_count += int(np.count_nonzero(corrs < 0.0))
             active_count += int(corrs.size)
 
     return min_corr, neg_count, active_count
@@ -74,25 +74,27 @@ def evaluate_stereo_field(y_raw: np.ndarray, sr: int) -> Tuple[StereoAudit, np.n
 
     layout_desc = "Stereo (2 ch)" if n_channels == 2 else f"Multichannel ({n_channels} ch, Front L/R audited)"
 
-    left = y_raw[0].astype(np.float64)
-    right = y_raw[1].astype(np.float64)
+    left = y_raw[0].astype(np.float64, copy=False)
+    right = y_raw[1].astype(np.float64, copy=False)
     n_samples = left.shape[-1]
 
-    e_left = float(np.mean(left ** 2))
-    e_right = float(np.mean(right ** 2))
+    sum_ll = float(np.dot(left, left))
+    sum_rr = float(np.dot(right, right))
+    e_left = sum_ll / n_samples
+    e_right = sum_rr / n_samples
 
     if e_left < 1e-12 and e_right < 1e-12:
         audit = StereoAudit(n_channels, layout_desc, 1.0, 1.0, 0.0, 0.0, -99.9, False)
         return audit, left.astype(np.float32)
 
-    denom = (np.sqrt(np.sum(left ** 2)) * np.sqrt(np.sum(right ** 2))) + EPS
-    global_corr = float(np.clip(np.sum(left * right) / denom, -1.0, 1.0))
+    sum_lr = float(np.dot(left, right))
+    denom = (math.sqrt(sum_ll) * math.sqrt(sum_rr)) + EPS
+    global_corr = float(np.clip(sum_lr / denom, -1.0, 1.0))
 
-    mid = (left + right) / 2.0
-    side = (left - right) / 2.0
-    e_mid = float(np.mean(mid ** 2))
-    e_side = float(np.mean(side ** 2))
-    e_stereo_avg = (e_left + e_right) / 2.0
+    e_lr = sum_lr / n_samples
+    e_mid = max(0.0, (e_left + e_right + 2.0 * e_lr) * 0.25)
+    e_side = max(0.0, (e_left + e_right - 2.0 * e_lr) * 0.25)
+    e_stereo_avg = (e_left + e_right) * 0.5
 
     ms_ratio = float(10 * math.log10(max(e_side, EPS) / max(e_mid, EPS)))
     mono_loss = float(10 * math.log10(max(e_mid, EPS) / max(e_stereo_avg, EPS)))
@@ -128,7 +130,7 @@ def evaluate_stereo_field(y_raw: np.ndarray, sr: int) -> Tuple[StereoAudit, np.n
         y_mono = (left if e_left >= e_right else right).astype(np.float32)
         fallback_used = True
     else:
-        y_mono = mid.astype(np.float32)
+        y_mono = ((left + right) * 0.5).astype(np.float32)
         fallback_used = False
 
     audit = StereoAudit(

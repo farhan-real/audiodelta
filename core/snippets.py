@@ -16,14 +16,16 @@ def resample_feature_matrix(features: np.ndarray, ratio: float) -> np.ndarray:
     if features.size == 0 or abs(ratio - 1.0) < 0.005:
         return features
 
-    n_feats, n_frames = features.shape
+    _, n_frames = features.shape
     new_n_frames = max(1, int(round(n_frames * ratio)))
-    orig_times = np.linspace(0.0, 1.0, n_frames)
-    new_times = np.linspace(0.0, 1.0, new_n_frames)
-
-    resampled = np.empty((n_feats, new_n_frames), dtype=np.float32)
-    for i in range(n_feats):
-        resampled[i, :] = np.interp(new_times, orig_times, features[i, :])
+    if n_frames == 1:
+        resampled = np.repeat(features, new_n_frames, axis=1).astype(np.float32, copy=False)
+    else:
+        pos = np.linspace(0.0, float(n_frames - 1), new_n_frames, dtype=np.float64)
+        i0 = np.floor(pos).astype(np.intp)
+        i1 = np.minimum(i0 + 1, n_frames - 1)
+        w = (pos - i0).astype(np.float32)
+        resampled = ((1.0 - w) * features[:, i0] + w * features[:, i1]).astype(np.float32, copy=False)
 
     return resampled / np.maximum(np.linalg.norm(resampled, axis=0, keepdims=True), EPS)
 
@@ -119,31 +121,54 @@ def _scan_diagonals(
     if min(n_a, n_b) < min_frames:
         return []
 
-    S = np.clip(a.combined_features.T @ b_combined, 0.0, 1.0)
+    S = a.combined_features.T @ b_combined
+    np.clip(S, 0.0, 1.0, out=S)
 
     min_diag = -(n_a - min_frames)
     max_diag = n_b - min_frames
-    diag_indices = range(min_diag, max_diag + 1)
     total_diags = (max_diag - min_diag) + 1
+    if total_diags <= 0:
+        return []
+
+    rows, cols = np.nonzero(S >= sim_threshold)
+    if rows.size == 0:
+        return []
+
+    diag_offsets = cols - rows
+    valid_mask = (diag_offsets >= min_diag) & (diag_offsets <= max_diag)
+    if not np.any(valid_mask):
+        return []
+
+    diag_counts = np.bincount(diag_offsets[valid_mask] - min_diag, minlength=total_diags)
+    min_hits = 1 if min_frames < 2 * smooth_frames else max(1, (min_frames - 2 * smooth_frames) // smooth_frames + 1)
+    active_indices = np.flatnonzero(diag_counts >= min_hits)
+    n_active = int(active_indices.size)
+    if n_active == 0:
+        return []
 
     candidates: List[MatchedSnippet] = []
     bar = ProgressBar(total=total_diags, prefix=progress_prefix, length=24) if show_progress else None
 
-    for idx, d in enumerate(diag_indices):
-        if bar is not None and (idx % 25 == 0 or idx == total_diags - 1):
-            bar.update(idx + 1)
+    for pos_idx, idx in enumerate(active_indices):
+        if bar is not None and (pos_idx % 25 == 0 or pos_idx == n_active - 1):
+            bar.update(int(idx) + 1)
 
+        d = min_diag + int(idx)
         diag = np.diagonal(S, offset=d)
-        if len(diag) < min_frames or np.max(diag) < sim_threshold:
+        if diag.size < min_frames:
             continue
 
         smooth_diag = uniform_filter1d(diag, size=smooth_frames, mode="nearest")
         matched_mask = smooth_diag >= sim_threshold
+        if int(np.count_nonzero(matched_mask)) < min_frames:
+            continue
 
-        padded = np.r_[False, matched_mask, False]
-        diff = np.diff(padded.astype(np.int8))
-        starts = np.where(diff == 1)[0]
-        ends = np.where(diff == -1)[0]
+        padded = np.empty(matched_mask.size + 2, dtype=np.bool_)
+        padded[0] = False
+        padded[-1] = False
+        padded[1:-1] = matched_mask
+        starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+        ends = np.flatnonzero(~padded[1:] & padded[:-1])
 
         for s, e in zip(starts, ends):
             run_len = int(e - s)
@@ -179,11 +204,11 @@ def _scan_diagonals(
             if eval_len > 0:
                 ca = a.chroma_features[:, ia_start : ia_start + eval_len]
                 cb = b_chroma[:, ib_start : ib_start + eval_len]
-                harm_score = float(np.mean(np.sum(ca * cb, axis=0)))
+                harm_score = float(np.einsum("ij,ij->", ca, cb) / eval_len)
 
                 ta = a.timbral_features[:, ia_start : ia_start + eval_len]
                 tb = b_timbral[:, ib_start : ib_start + eval_len]
-                timb_score = float(np.mean(np.sum(ta * tb, axis=0)))
+                timb_score = float(np.einsum("ij,ij->", ta, tb) / eval_len)
             else:
                 harm_score = score
                 timb_score = score

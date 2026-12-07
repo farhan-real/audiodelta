@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import os
 import re
 import sys
+import threading
 from typing import Generator, List, Optional, Tuple
 
 if os.name == "nt":
@@ -124,112 +125,123 @@ def c_pct(val: float, enabled: bool = True) -> str:
     return colorize(str_val, Colors.CYAN, enabled)
 
 
+_STDERR_LOCK = threading.RLock()
+_STDERR_SUPPRESS_DEPTH = 0
+_STDERR_TARGET_FD = 2
+_STDERR_SAVED_FD = -1
+_STDERR_OLD_WIN_HANDLE = None
+
+
 @contextmanager
 def suppress_c_stderr() -> Generator[None, None, None]:
     """
-    Context manager that temporarily suppresses low-level C library stderr output
-    (such as libmpg123 / libsndfile ID3 parser messages).
-
-    Targeting descriptor 2 directly ensures C-level stderr is suppressed even if
-    Python's sys.stderr has been wrapped or replaced with an in-memory stream.
-    On Windows, it also synchronizes the Win32 STD_ERROR_HANDLE so that C runtime
-    DLLs (libmpg123) built with MSVC/vcpkg redirect cleanly to devnull.
+    Thread-safe, re-entrant context manager that temporarily suppresses low-level
+    C library stderr output (such as libmpg123 / libsndfile ID3 parser messages).
     """
-    target_fd = 2
-    if sys.stderr is not None:
-        try:
-            target_fd = sys.stderr.fileno()
-        except Exception:
+    global _STDERR_SUPPRESS_DEPTH, _STDERR_TARGET_FD, _STDERR_SAVED_FD, _STDERR_OLD_WIN_HANDLE
+
+    entered = False
+    with _STDERR_LOCK:
+        if _STDERR_SUPPRESS_DEPTH > 0:
+            _STDERR_SUPPRESS_DEPTH += 1
+            entered = True
+        else:
             target_fd = 2
+            if sys.stderr is not None:
+                try:
+                    target_fd = sys.stderr.fileno()
+                except Exception:
+                    target_fd = 2
+                try:
+                    sys.stderr.flush()
+                except Exception:
+                    pass
 
-    if sys.stderr is not None:
-        try:
-            sys.stderr.flush()
-        except Exception:
-            pass
-
-    saved_fd = -1
-    null_fd = -1
-    redirected = False
-    old_win_handle = None
-
-    try:
-        saved_fd = os.dup(target_fd)
-        null_fd = os.open(os.devnull, os.O_WRONLY)
-
-        if os.name == "nt" and _kernel32 is not None and _msvcrt is not None:
-            try:
-                old_win_handle = _kernel32.GetStdHandle(_STD_ERROR_HANDLE)
-            except Exception:
-                old_win_handle = None
-
-        os.dup2(null_fd, target_fd)
-        redirected = True
-
-        if os.name == "nt" and _kernel32 is not None and _msvcrt is not None and old_win_handle is not None:
-            try:
-                devnull_win_handle = _msvcrt.get_osfhandle(target_fd)
-                _kernel32.SetStdHandle(_STD_ERROR_HANDLE, devnull_win_handle)
-            except Exception:
-                pass
-
-    except Exception:
-        if redirected:
-            try:
-                os.dup2(saved_fd, target_fd)
-            except Exception:
-                pass
+            saved_fd = -1
+            null_fd = -1
             redirected = False
-
-        if old_win_handle is not None and os.name == "nt" and _kernel32 is not None:
-            try:
-                _kernel32.SetStdHandle(_STD_ERROR_HANDLE, old_win_handle)
-            except Exception:
-                pass
             old_win_handle = None
 
-    finally:
-        if null_fd != -1:
             try:
-                os.close(null_fd)
-            except Exception:
-                pass
-            null_fd = -1
+                saved_fd = os.dup(target_fd)
+                null_fd = os.open(os.devnull, os.O_WRONLY)
 
-        if not redirected and saved_fd != -1:
-            try:
-                os.close(saved_fd)
+                if os.name == "nt" and _kernel32 is not None and _msvcrt is not None:
+                    try:
+                        old_win_handle = _kernel32.GetStdHandle(_STD_ERROR_HANDLE)
+                    except Exception:
+                        old_win_handle = None
+
+                os.dup2(null_fd, target_fd)
+                redirected = True
+
+                if os.name == "nt" and _kernel32 is not None and _msvcrt is not None and old_win_handle is not None:
+                    try:
+                        devnull_win_handle = _msvcrt.get_osfhandle(target_fd)
+                        _kernel32.SetStdHandle(_STD_ERROR_HANDLE, devnull_win_handle)
+                    except Exception:
+                        pass
             except Exception:
-                pass
-            saved_fd = -1
+                if redirected:
+                    try:
+                        os.dup2(saved_fd, target_fd)
+                    except Exception:
+                        pass
+                    redirected = False
+
+                if old_win_handle is not None and os.name == "nt" and _kernel32 is not None:
+                    try:
+                        _kernel32.SetStdHandle(_STD_ERROR_HANDLE, old_win_handle)
+                    except Exception:
+                        pass
+                    old_win_handle = None
+            finally:
+                if null_fd != -1:
+                    try:
+                        os.close(null_fd)
+                    except Exception:
+                        pass
+                if not redirected and saved_fd != -1:
+                    try:
+                        os.close(saved_fd)
+                    except Exception:
+                        pass
+
+            if redirected:
+                _STDERR_TARGET_FD = target_fd
+                _STDERR_SAVED_FD = saved_fd
+                _STDERR_OLD_WIN_HANDLE = old_win_handle
+                _STDERR_SUPPRESS_DEPTH = 1
+                entered = True
 
     try:
         yield
     finally:
-        if sys.stderr is not None:
-            try:
-                sys.stderr.flush()
-            except Exception:
-                pass
-
-        if old_win_handle is not None and os.name == "nt" and _kernel32 is not None:
-            try:
-                _kernel32.SetStdHandle(_STD_ERROR_HANDLE, old_win_handle)
-            except Exception:
-                pass
-
-        if redirected:
-            try:
-                os.dup2(saved_fd, target_fd)
-            except Exception:
-                pass
-
-        if saved_fd != -1:
-            try:
-                os.close(saved_fd)
-            except Exception:
-                pass
-            saved_fd = -1
+        if entered:
+            with _STDERR_LOCK:
+                _STDERR_SUPPRESS_DEPTH -= 1
+                if _STDERR_SUPPRESS_DEPTH == 0:
+                    if sys.stderr is not None:
+                        try:
+                            sys.stderr.flush()
+                        except Exception:
+                            pass
+                    if _STDERR_OLD_WIN_HANDLE is not None and os.name == "nt" and _kernel32 is not None:
+                        try:
+                            _kernel32.SetStdHandle(_STD_ERROR_HANDLE, _STDERR_OLD_WIN_HANDLE)
+                        except Exception:
+                            pass
+                    if _STDERR_SAVED_FD != -1:
+                        try:
+                            os.dup2(_STDERR_SAVED_FD, _STDERR_TARGET_FD)
+                        except Exception:
+                            pass
+                        try:
+                            os.close(_STDERR_SAVED_FD)
+                        except Exception:
+                            pass
+                    _STDERR_SAVED_FD = -1
+                    _STDERR_OLD_WIN_HANDLE = None
 
 
 class ProgressBar:
