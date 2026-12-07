@@ -24,3 +24,6 @@ Thumbs.db
 *.md
 !README.md
 !API.md
+*.ps1
+*.sh
+*.txt
